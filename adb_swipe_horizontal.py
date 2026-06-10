@@ -27,7 +27,7 @@ except: max_sleep_seconds = 14
 def gen_swipe_cmd():
     # horizontal swipe: mostly leftwards but with a small vertical jitter
     srcX = randint(594, 1077)
-    srcY = randint(1539, 2103)
+    srcY = randint(239, 303)
     return f'input swipe {srcX} {srcY} {srcX - randint(327, 539)} {srcY + randint(-151, 115)} {randint(39, 97)}\n'
 
 
