@@ -60,7 +60,7 @@ def gen_swipe_cmd(bounds=None):
     # if bounds is None:
     srcX = randint(137, 772)
     srcY = randint(700, 750)
-    return f'input swipe {srcX} {srcY} {srcX + randint(-77, 120)} {srcY - randint(600, 700)} {randint(50, 97)}\n'
+    return f'input swipe {srcX} {srcY} {srcX + randint(-77, 120)} {srcY - randint(600, 700)} {randint(350, 397)}\n'
 
     left, top, right, bottom = bounds
     width = max(right - left, 1)
