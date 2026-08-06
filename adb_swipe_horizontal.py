@@ -13,9 +13,12 @@ import re
 
 
 allowed_apps = {'com.xunmeng.pinduoduo', "com.sankuai.meituan", 'com.taobao.tao', "com.cat.readall"}
+split_chooser_packages = {'com.bbk.launcher2', 'com.vivo.smartmultiwindow', 'com.vivo.globalsearch'}
 
-app_name_regex = re.compile(r'mSurface=Surface\(name=(.*)\)')
-app_area_regex = re.compile(r'rect=\(.*\) (\d+) x (\d+) transform=')
+app_name_regex = re.compile(r'mSurface=Surface\(name=(.*?)\)')
+focus_window_regex = re.compile(r'mCurrentFocus=Window\{[^}]+ ([^ ]+)\}')
+window_header_regex = re.compile(r'Window #\d+ Window\{[^}]+ ([^ ]+)\}:')
+window_config_regex = re.compile(r'mBounds=Rect\((\d+), (\d+) - (\d+), (\d+)\).*mWindowingMode=([a-z\-]+).*mActivityType=([a-z\-]+)')
 output_end_marker_regex = re.compile(r'^0[\r]?$')
 cmd_args = sys.argv
 try: min_sleep_seconds = int(cmd_args[1])
@@ -32,8 +35,26 @@ def gen_swipe_cmd():
 
 
 def gen_small_swipe_cmd():
-    # when more than one allowed app is present (split screen), do a short horizontal swipe
+    # when split screen is active, do a short horizontal swipe first
     return 'input swipe 594 1539 694 1539\n'
+
+
+def is_allowed_app(app_name: str) -> bool:
+    for allowed_app in allowed_apps:
+        if allowed_app in app_name:
+            return True
+    return False
+
+
+def get_package_name(window_name: str) -> str:
+    return window_name.split('/', 1)[0]
+
+
+def is_split_chooser_window(window) -> bool:
+    package_name = get_package_name(window['app_name'])
+    if package_name in split_chooser_packages:
+        return True
+    return window.get('activity_type') == 'home'
 
 
 def get_call_state(procId: subprocess.Popen) -> int:
@@ -54,11 +75,12 @@ def get_call_state(procId: subprocess.Popen) -> int:
         print(f"Error executing adb command: {e}")
 
 
-def allowed_app_focused(procId: subprocess.Popen) -> (bool, int):
-    cmd = """dumpsys window w | grep -v 'com.android.systemui.ImageWallpaper' | grep 'mSurface=Surface(name=com' -A 3 && echo \\0\n"""
+def allowed_app_focused(procId: subprocess.Popen):
+    # Use the same window-based parsing as adb_swipe_vertical.py so we can
+    # reliably identify the upper split app via mWindowingMode.
+    cmd = "dumpsys window | grep -Ei 'mCurrentFocus='; dumpsys window windows && echo \\0\n"
     procId.stdin.write(cmd.encode())
     procId.stdin.flush()
-    result = False
     output = ""
     try:
         while line := procId.stdout.readline().decode():
@@ -67,21 +89,81 @@ def allowed_app_focused(procId: subprocess.Popen) -> (bool, int):
             output += line
     except subprocess.CalledProcessError as e:
         print(f"Error executing adb command: {e}")
-    output_apps: list[str] = output.split('--')
-    for output_app in output_apps:
-        allowed_app_running = False
-        if app_name := app_name_regex.search(output_app):
-            app_name = app_name.group(1)
-            for allowed_app in allowed_apps:
-                if allowed_app in app_name:
-                    allowed_app_running = True
-                    break
-            if allowed_app_running:
-                if app_area := app_area_regex.search(output_app):
-                    area_x, area_y = int(app_area.group(1)), int(app_area.group(2))
-                    if area_y > 1400:
-                        return True, len(output_apps)
-    raise KeyboardInterrupt(f'Allowed apps not focused. Current app {output}')
+
+    focus_app = None
+    visible_windows = []
+    current_window = None
+
+    def append_window(window):
+        if not window:
+            return
+        if window.get('visible') and window.get('app_name') and window.get('bounds'):
+            visible_windows.append(window)
+
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if focus_match := focus_window_regex.search(line):
+            focus_app = focus_match.group(1)
+            continue
+        if window_match := window_header_regex.search(line):
+            append_window(current_window)
+            current_window = {
+                'window_name': window_match.group(1),
+                'app_name': None,
+                'bounds': None,
+                'windowing_mode': None,
+                'activity_type': None,
+                'visible': False,
+            }
+            continue
+        if current_window is None:
+            continue
+        if config_match := window_config_regex.search(line):
+            current_window['bounds'] = tuple(int(value) for value in config_match.groups()[:4])
+            current_window['windowing_mode'] = config_match.group(5)
+            current_window['activity_type'] = config_match.group(6)
+            continue
+        if app_name_match := app_name_regex.search(line):
+            current_window['app_name'] = app_name_match.group(1)
+            continue
+        if 'Surface: shown=true' in line:
+            current_window['visible'] = True
+
+    append_window(current_window)
+
+    split_windows = []
+    for window in visible_windows:
+        if window['windowing_mode'] in {'split-screen-primary', 'split-screen-secondary'}:
+            split_windows.append(window)
+
+    if split_windows:
+        for window in split_windows:
+            if is_split_chooser_window(window):
+                visible_apps = [split_window['app_name'] for split_window in split_windows]
+                raise KeyboardInterrupt(f'Split chooser active. focus={focus_app} visible={visible_apps}')
+
+    top_split_window = None
+    for window in split_windows:
+        if window['windowing_mode'] == 'split-screen-primary':
+            top_split_window = window
+            break
+
+    if top_split_window is not None:
+        # Relaxed rule: as long as the upper split app is an allowed app, continue.
+        # Height occupation and focus state are intentionally NOT checked.
+        top_app_name = top_split_window['app_name']
+        if not is_allowed_app(top_app_name):
+            raise KeyboardInterrupt(f'Upper split app not allowed. focus={focus_app} top={top_app_name}')
+        return True, True, top_split_window['bounds']
+
+    # Not in split screen: just require an allowed app to be visible.
+    for window in visible_windows:
+        app_name = window['app_name']
+        if is_allowed_app(app_name):
+            return True, False, None
+
+    visible_apps = [window['app_name'] for window in visible_windows]
+    raise KeyboardInterrupt(f'Allowed apps not focused. focus={focus_app} visible={visible_apps}')
 
 
 def answer_call():
@@ -100,10 +182,10 @@ while 1:
             try:
                 if (result := get_call_state(procId)) == 1:
                     answer_call()
-                (focused, total_apps) = allowed_app_focused(procId)
+                (focused, should_focus_first, swipe_bounds) = allowed_app_focused(procId)
                 if not focused:
                     raise KeyboardInterrupt
-                if total_apps > 1:
+                if should_focus_first:
                     swipe = gen_small_swipe_cmd() + swipe
                 break
             except KeyboardInterrupt:
