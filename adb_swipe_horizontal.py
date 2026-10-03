@@ -166,12 +166,62 @@ def allowed_app_focused(procId: subprocess.Popen):
     raise KeyboardInterrupt(f'Allowed apps not focused. focus={focus_app} visible={visible_apps}')
 
 
-def answer_call():
+def answer_call(serial=None):
     # stop the whole program for now!
     raise NotImplementedError('DO NOT INVOKE THIS FUNCTION')
-    # subprocess.call('adb shell input keyevent 5', shell=True)
+    # subprocess.call(f'adb -s {serial} shell input keyevent 5' if serial else 'adb shell input keyevent 5', shell=True)
 
-procId = subprocess.Popen('adb shell', stdin=subprocess.PIPE, stdout=subprocess.PIPE, shell=True)
+
+def list_adb_devices():
+    """Return [(serial, state, details)] parsed from `adb devices -l`."""
+    out = subprocess.check_output(['adb', 'devices', '-l'], text=True, stderr=subprocess.STDOUT)
+    devices = []
+    for line in out.splitlines()[1:]:  # skip "List of devices attached"
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        details = parts[2] if len(parts) > 2 else ''
+        devices.append((serial, state, details))
+    return devices
+
+
+def is_emulator_device(serial: str, details: str = '') -> bool:
+    s = f'{serial} {details}'.lower()
+    if serial.startswith('emulator-'):
+        return True
+    if re.match(r'^(127\.0\.0\.1|localhost):\d+$', serial):
+        return True
+    if 'emulator' in s or 'genymotion' in s or 'sdk_gphone' in s or ' vbox' in s:
+        return True
+    return False
+
+
+def pick_physical_device() -> str:
+    devices = [d for d in list_adb_devices() if d[1] == 'device']
+    if not devices:
+        # show raw output to help debugging (e.g. unauthorized/offline)
+        raise SystemExit(f'adb devices 无可用设备:\n{subprocess.check_output(["adb", "devices", "-l"], text=True)}')
+    physical = [d for d in devices if not is_emulator_device(d[0], d[2])]
+    chosen = (physical or devices)[0]
+    if len(devices) > 1:
+        all_serials = ', '.join(d[0] for d in devices)
+        print(f'检测到多个设备 [{all_serials}]，选用 {"真机" if chosen in physical else "首个可用设备"}: {chosen[0]}')
+    else:
+        print(f'选用设备: {chosen[0]}')
+    return chosen[0]
+
+
+def start_adb_shell(serial: str) -> subprocess.Popen:
+    return subprocess.Popen(['adb', '-s', serial, 'shell'],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+adb_serial = pick_physical_device()
+procId = start_adb_shell(adb_serial)
 time.sleep(3)
 while 1:
     try:
@@ -181,7 +231,7 @@ while 1:
         while 1:
             try:
                 if (result := get_call_state(procId)) == 1:
-                    answer_call()
+                    answer_call(adb_serial)
                 (focused, should_focus_first, swipe_bounds) = allowed_app_focused(procId)
                 if not focused:
                     raise KeyboardInterrupt
@@ -193,7 +243,7 @@ while 1:
             except (BrokenPipeError, OSError):
                 procId.kill()
                 traceback.print_exc()
-                procId = subprocess.Popen('adb shell', stdin=subprocess.PIPE, stdout=subprocess.PIPE, shell=True)
+                procId = start_adb_shell(adb_serial)
                 time.sleep(3)
         while 1:
             try:
@@ -203,7 +253,7 @@ while 1:
             except BrokenPipeError:
                 procId.kill()
                 traceback.print_exc()
-                procId = subprocess.Popen('adb shell', stdin=subprocess.PIPE, stdout=subprocess.PIPE, shell=True)
+                procId = start_adb_shell(adb_serial)
                 time.sleep(3)
         while sleep_time > 0:
             print('\r', end='')
