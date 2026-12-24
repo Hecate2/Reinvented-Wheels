@@ -22,7 +22,6 @@ import re
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -32,8 +31,6 @@ import meituan_ocr
 PKG = "com.sankuai.meituan"
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "meituan_coins_state.json")
-TMP = os.path.join(tempfile.gettempdir(), "meituan_coins")
-SHOT = os.path.join(TMP, "screen.png")
 UI_XML = "/sdcard/mt_ui.xml"
 
 REWARD_RE = re.compile(r"[+＋]\s*(\d{1,4})")
@@ -172,15 +169,20 @@ def is_game_activity(act):
     return "mgc" in a or "gameactivity" in a or "gameplay" in a
 
 
-def screenshot_to(path, timeout=15):
+def capture_png(timeout=15):
+    """内存截屏，返回 (PNG bytes, w, h)，不写磁盘。"""
     try:
-        with open(path, "wb") as f:
-            subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=f, check=True, timeout=timeout)
-        with open(path, "rb") as f:
-            head = f.read(24)
-        if head[:8] != b"\x89PNG\r\n\x1a\n":
+        r = subprocess.run(
+            ["adb", "exec-out", "screencap", "-p"],
+            capture_output=True, check=True, timeout=timeout,
+        )
+        data = r.stdout or b""
+        if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
             return None
-        return struct.unpack(">II", head[16:24])
+        w, h = struct.unpack(">II", data[16:24])
+        if w < 100 or h < 100:
+            return None
+        return data, w, h
     except (subprocess.SubprocessError, OSError, ValueError):
         return None
 
@@ -199,16 +201,15 @@ def dump_ui():
 
 
 def _shot_and_ocr(accurate=False):
-    os.makedirs(TMP, exist_ok=True)
     for _ in range(2):
-        wh = screenshot_to(SHOT)
-        if wh:
+        cap = capture_png()
+        if cap:
             break
     else:
         return 0, 0, []
-    w, h = wh
+    data, w, h = cap
     try:
-        lines = meituan_ocr.recognize(SHOT, w, h, accurate)
+        lines = meituan_ocr.recognize(data, w, h, accurate)
     except Exception as e:
         log(f"  OCR 失败：{e}")
         return w, h, None
@@ -319,7 +320,6 @@ class Screen:
 
 
 def capture_screen(accurate=False, with_ui=True):
-    os.makedirs(TMP, exist_ok=True)
     if with_ui:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             f_img = ex.submit(_shot_and_ocr, accurate)
@@ -983,6 +983,28 @@ def force_stop_launch_app():
     log(f"  美团已启动：{focus()}")
 
 
+_LAST_ZONE_SCREEN = None
+
+
+def _remember_zone_screen(screen):
+    global _LAST_ZONE_SCREEN
+    if screen and screen.w and screen.ocr_ok and screen.nodes:
+        _LAST_ZONE_SCREEN = (time.time(), screen)
+    return screen
+
+
+def take_recent_zone_screen(max_age=2.0):
+    """取刚刚 ensure_game_zone() 已验证过的游戏区画面，避免原地重复截图+OCR。"""
+    global _LAST_ZONE_SCREEN
+    if not _LAST_ZONE_SCREEN:
+        return None
+    ts, screen = _LAST_ZONE_SCREEN
+    if time.time() - ts > max_age:
+        return None
+    _LAST_ZONE_SCREEN = None
+    return screen
+
+
 def ensure_game_zone(refresh=False):
     """确保在“视频 → 游戏”区；不滚动页面，保留当前位置。"""
     if refresh:
@@ -1006,6 +1028,7 @@ def ensure_game_zone(refresh=False):
             continue
         if is_zone_screen(screen):
             log(f"  已在游戏区（第 {i + 1} 次检查）")
+            _remember_zone_screen(screen)
             return True
         if close_popup(screen):
             time.sleep(0.8)
@@ -1387,22 +1410,18 @@ def parse_toast_lines(lines, w, h):
 
 def read_reward_toast():
     """退出游戏后立即抓 2 张图再 OCR，尽量不错过短暂的“任务完成 +N”提示。"""
-    os.makedirs(TMP, exist_ok=True)
-    paths = []
+    shots = []
     t0 = time.time()
     for i, delay in enumerate((0.0, 0.6)):
         wait = delay - (time.time() - t0)
         if wait > 0:
             time.sleep(wait)
-        p = os.path.join(TMP, f"toast_{i}.png")
-        if screenshot_to(p):
-            paths.append(p)
-    for p in paths:
+        cap = capture_png()
+        if cap:
+            shots.append(cap)
+    for data, w, h in shots:
         try:
-            with open(p, "rb") as f:
-                head = f.read(24)
-            w, h = struct.unpack(">II", head[16:24])
-            lines = meituan_ocr.recognize(p, w, h, False)
+            lines = meituan_ocr.recognize(data, w, h, False)
         except Exception as e:
             log(f"  toast OCR 失败：{e}")
             continue
@@ -1549,8 +1568,12 @@ def find_next_card(scanner, st, max_steps=30, miss_limit=5):
     misses = 0
     prev_sig = None
     same_confirmed = False
+    pending = take_recent_zone_screen(2.0)
     for step in range(max_steps):
-        screen = grab_screen()
+        if pending is not None:
+            screen, pending = pending, None
+        else:
+            screen = grab_screen()
         if screen is None:
             log("  截图/OCR 失败，停止扫描")
             return None
@@ -1558,6 +1581,7 @@ def find_next_card(scanner, st, max_steps=30, miss_limit=5):
             log("  当前不在游戏区，尝试回到游戏区")
             if not ensure_game_zone():
                 return None
+            pending = take_recent_zone_screen(2.0)
             continue
         cards, scanner.current_seconds = parse_reward_cards(screen, scanner.current_seconds)
         eligible = []
@@ -1612,13 +1636,18 @@ def verify_card_presence(scanner, st, target):
     same_confirmed = False
     top_tries = 0
     top_checked = False
+    pending = take_recent_zone_screen(2.0)
     for _ in range(40):
-        screen = grab_screen()
+        if pending is not None:
+            screen, pending = pending, None
+        else:
+            screen = grab_screen()
         if screen is None:
             return "unknown", had_other, not moved
         if not is_zone_screen(screen):
             if not ensure_game_zone():
                 return "unknown", had_other, not moved
+            pending = take_recent_zone_screen(2.0)
             continue
         if not top_checked:
             if at_zone_top(screen) or top_tries >= 2:
@@ -1713,12 +1742,12 @@ def main():
     args = ap.parse_args()
 
     ensure_ocr_interpreter()
-    os.makedirs(TMP, exist_ok=True)
     backend = meituan_ocr.backend_name()
     if not backend:
         log("没有可用的 OCR 后端：请先 pip install rapidocr-onnxruntime")
         return 1
     log(f"OCR 后端：{backend}")
+    meituan_ocr.prewarm(False, *screen_size())
     sh("input", "keyevent", "KEYCODE_WAKEUP")
 
     st = load_state()
