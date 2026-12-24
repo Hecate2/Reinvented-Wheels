@@ -4,7 +4,8 @@
 流程：进入“视频 → 游戏”区 → 同时做 UI dump（卡片标题/启动点/分区）与截图 OCR（+N 徽标/秒数）→
 选第一张未领奖励卡 → 启动后不点屏幕，只累计游戏内时间（排除广告/外部 App）→ 双击返回 →
 立即截图 OCR 捕获“任务完成 +N”toast；没捕获就 force-stop 重启美团，从顶部重新扫描验证徽标是否消失；
-若停留时间已足够但徽标仍在，则视为美团自身 bug 先跳过，不重试。已处理记录按天保存在 meituan_coins_state.json。
+若停留时间已足够但徽标仍在，则视为美团自身 bug 先跳过，不重试。停留时间包含广告页、排除外部 App；
+遇到“需要重启游戏才能更新”提示时，等停留时间足够后再点确认并立即退出。已处理记录按天保存在 meituan_coins_state.json。
 
 用法：
     python3 meituan_coins.py [--refresh] [--dry-run] [--max-games N]
@@ -51,6 +52,17 @@ TOAST_TITLE_RE = re.compile(r"任务完成|恭喜获得|奖励已到账|领取�
 TOAST_SKIP_RE = re.compile(r"已完成|继续|更多游戏")
 ALREADY_RE = re.compile(r"已达上限|已达到上限|已领完|今日已领|已经领过|明天再来|明日再来|次数已用完|今日次数")
 FAIL_TOAST_RE = re.compile(r"广告任务未完成|无法获得奖|任务未完成|未完成，无法")
+UPDATE_RESTART_RE = re.compile(
+    r"(?:重启|重新启动|重新进入)[\s\S]{0,16}(?:游戏|更新|升级|生效)"
+    r"|(?:更新|升级|新版本|版本)[\s\S]{0,16}(?:重启|重新启动|重新进入)"
+    r"|需要重启游戏"
+)
+UPDATE_RESTART_CONFIRM_RE = re.compile(
+    r"^\s*(?:确认|确定|好的|好|确认重启(?:游戏)?|立即重启(?:游戏)?|退出并重启|退出重启"
+    r"|重启并更新(?:游戏)?|重启更新(?:游戏)?|重启(?:游戏)?|重新启动(?:游戏)?"
+    r"|立即更新(?:并重启)?|更新并重启(?:游戏)?|确认更新(?:并重启)?|确认并重启|立即重启更新|立即重启并更新)\s*$"
+)
+UPDATE_RESTART_EXCLUDE_RE = re.compile(r"取消|关闭|跳过|暂不|稍后|以后再说|下次再说|我再想想")
 SYSTEM_PKG_RE = re.compile(r"launcher|desktop|systemui|keyguard|(?:^|\.)home(?:$|\.)", re.I)
 
 AD_APPS = set()
@@ -1163,10 +1175,110 @@ def close_ad():
     return False
 
 
+def _node_label(n):
+    return (n.text + " " + n.desc).strip()
+
+
+def has_update_restart_dialog(nodes):
+    blob = "\n".join(_node_label(n) for n in nodes if valid_box(n.bounds) and _node_label(n))
+    return bool(UPDATE_RESTART_RE.search(blob))
+
+
+def find_update_restart_button(nodes):
+    best = None
+    for n in nodes:
+        if not n.clickable or not valid_box(n.bounds):
+            continue
+        label = next((x for x in (n.text.strip(), n.desc.strip())
+                      if x and UPDATE_RESTART_CONFIRM_RE.match(x)), None)
+        if not label:
+            continue
+        if UPDATE_RESTART_EXCLUDE_RE.search(label):
+            continue
+        priority = 2 if re.search(r"重启|重新启动|立即更新|更新并", label) else 1
+        if best is None or priority > best[0]:
+            best = (priority, n, label)
+    return (best[1], best[2]) if best else (None, "")
+
+
+def find_update_restart_action(nodes=None, with_ocr=True):
+    """查找“需要重启游戏才能更新”提示的确认按钮，返回 ((x, y), 标签) 或 None。"""
+    if nodes is None:
+        nodes = parse_nodes(dump_ui())
+    if has_update_restart_dialog(nodes):
+        btn, label = find_update_restart_button(nodes)
+        if btn is not None:
+            return center(btn.bounds), label
+    if not with_ocr:
+        return None
+    w, h, lines = _shot_and_ocr(False)
+    if not lines:
+        return None
+    blob = "\n".join(l[4] for l in lines)
+    if not UPDATE_RESTART_RE.search(blob):
+        return None
+    best = None
+    for l in lines:
+        label = l[4].strip()
+        if not label or not UPDATE_RESTART_CONFIRM_RE.match(label):
+            continue
+        if UPDATE_RESTART_EXCLUDE_RE.search(label):
+            continue
+        priority = 2 if re.search(r"重启|重新启动|立即更新|更新并", label) else 1
+        if best is None or priority > best[0]:
+            best = (priority, center(l), label)
+    if best:
+        return best[1], best[2] + "（OCR）"
+    return None
+
+
+def tap_update_restart(action):
+    (x, y), label = action
+    tap(x, y)
+    log(f"  游戏提示需重启更新，点“{label}”")
+    time.sleep(0.8)
+
+
+def confirm_update_restart():
+    """若出现“需要重启游戏才能更新”提示，点确认重启。返回是否点击。"""
+    action = find_update_restart_action()
+    if not action:
+        return False
+    tap_update_restart(action)
+    return True
+
+
+def wait_game_restart(timeout=12):
+    """确认重启更新后，等游戏重启（保持游戏前台）后立即返回以便退出。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(0.5)
+        pkg, act = focus()
+        if pkg != PKG:
+            recover_env()
+            continue
+        if is_ad_activity(act):
+            close_ad()
+            continue
+        if is_game_activity(act):
+            time.sleep(0.4)
+            return True
+    return False
+
+
 def handle_game_dialog():
-    """游戏内只点明确的“取消/关闭/跳过/我知道了”等安全按钮，不点确认/确定/好的。"""
+    """游戏内只点明确的“取消/关闭/跳过/我知道了”等安全按钮，不点确认/确定/好的。
+
+    若发现“需要重启游戏才能更新”提示，返回其确认按钮 ((x, y), 标签)，保留到时间等够后再点。
+    """
     xml = dump_ui()
-    for n in parse_nodes(xml):
+    nodes = parse_nodes(xml)
+    if has_update_restart_dialog(nodes):
+        btn, label = find_update_restart_button(nodes)
+        if btn is not None:
+            return center(btn.bounds), label
+        return None
+    for n in nodes:
         if not valid_box(n.bounds):
             continue
         label = (n.text or n.desc).strip()
@@ -1175,7 +1287,7 @@ def handle_game_dialog():
             log(f"  游戏内弹窗，点“{label}”")
             time.sleep(0.5)
             return True
-    return False
+    return None
 
 
 def scroll_to_top():
@@ -1217,7 +1329,10 @@ def exit_game():
                 time.sleep(0.45)
                 pkg2, act2 = focus()
                 if pkg2 == PKG and is_game_activity(act2):
-                    click_ad_leave()
+                    if confirm_update_restart():
+                        wait_game_restart()
+                    else:
+                        click_ad_leave()
             continue
         log(f"  已离开游戏页面：{act}")
         return True
@@ -1301,7 +1416,7 @@ def read_reward_toast():
 
 def play_game(card):
     """启动、等待、退出并返回 (状态, 奖励)。状态：reward/already/not_credited/none/not_started。"""
-    need = card.seconds + 5
+    need = card.seconds + 3
     log(f"▶ 启动「{card.title}」：要求 {card.seconds} 秒，+{card.reward} 币，等待 {need} 秒")
     tap(*card.launch)
     t0 = time.time()
@@ -1328,23 +1443,41 @@ def play_game(card):
         return ("not_started", None)
     log(f"  已进入游戏页面（{act}），开始累计游戏内时间")
     valid = 0.0
+    elapsed = 0.0
     last = time.time()
     next_ui = time.time() + 3.0
     ads = 0
+    end_check_at = max(0.0, need - 16.0)
+    update_checked = False
+    update_action = None
     wall_limit = time.time() + need + 300
-    while valid < need and time.time() < wall_limit:
+    while elapsed < need and time.time() < wall_limit:
         now = time.time()
         dt = now - last
         last = now
         pkg, act = focus()
         if pkg == PKG and is_game_activity(act):
             valid += dt
-            if valid >= need:
+            elapsed += dt
+            if not update_checked and elapsed >= end_check_at:
+                # 在临近结束、仍处于游戏停留时间内检查“重启更新”提示，不额外拖长总耗时
+                update_checked = True
+                update_action = find_update_restart_action(with_ocr=True)
+                consumed = time.time() - last
+                if consumed > 0:
+                    valid += consumed
+                    elapsed += consumed
+                    last = time.time()
+            if elapsed >= need:
                 break
-            if now >= next_ui:
-                handle_game_dialog()
+            if time.time() >= next_ui:
+                if update_action is None:
+                    dialog_res = handle_game_dialog()
+                    if isinstance(dialog_res, tuple):
+                        update_action = dialog_res
+                        update_checked = True
                 next_ui = time.time() + 12.0
-            time.sleep(min(1.0, max(0.2, need - valid)))
+            time.sleep(min(1.0, max(0.2, need - elapsed)))
             continue
         if pkg != PKG:
             log(f"  游戏期间跳出美团：{pkg}/{act}，退出该 App")
@@ -1352,18 +1485,38 @@ def play_game(card):
             last = time.time()
             continue
         if is_ad_activity(act):
+            # 广告仍属于本次游戏停留过程，计入停留时间；时间足够就立即准备退出，不再追着关广告
+            elapsed += dt
+            if elapsed >= need:
+                log("  停留时间已足够（含广告），立即退出游戏")
+                break
             ads += 1
             log(f"  发现广告页面 {act}（第 {ads} 次）")
-            if ads > 8:
-                log("  广告反复出现，放弃等待并退出游戏")
-                break
+            near_end = elapsed >= need - 2.5
             close_ad()
-            last = time.time()
+            # 关广告耗时也属于本次游戏停留时间；临近结束时点完“放弃奖励离开”就立刻退出
+            consumed = time.time() - last
+            if consumed > 0:
+                elapsed += consumed
+                last = time.time()
+            if near_end:
+                log("  时间即将足够，处理完广告后立即退出游戏")
+                break
             continue
         log(f"  已离开游戏页面：{act}")
         break
-    if valid < need:
-        log(f"  游戏内有效时间 {valid:.0f}/{need} 秒，结束等待")
+    if elapsed < need:
+        log(f"  游戏内停留时间 {elapsed:.0f}/{need} 秒（有效游戏时间 {valid:.0f} 秒），结束等待")
+    if update_action and elapsed < need:
+        pkg0, act0 = focus()
+        if pkg0 == PKG and is_game_activity(act0):
+            wait = need - elapsed
+            log(f"  等待剩余 {wait:.0f} 秒后确认重启更新")
+            time.sleep(max(0.0, wait))
+            elapsed = need
+    if elapsed >= need and update_action:
+        tap_update_restart(update_action)
+        wait_game_restart()
     pkg, act = focus()
     if pkg != PKG:
         recover_env()
