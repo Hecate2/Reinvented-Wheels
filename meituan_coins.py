@@ -942,22 +942,10 @@ def recover_env(max_tries=6):
 
 
 def close_popup(screen):
-    """关闭首页定位弹窗等安全弹窗。"""
+    """关闭首页安全弹窗（忽略定位引导弹窗，避免跳到系统定位设置）。"""
     nodes, w, h = screen.nodes, screen.w, screen.h
-    if any("开启定位服务" in n.text and valid_box(n.bounds) for n in nodes):
-        for n in nodes:
-            if n.clickable and valid_box(n.bounds) and (
-                    "locate" in n.rid.lower() or "close" in n.rid.lower()):
-                tap(*center(n.bounds))
-                log("  关闭首页定位引导弹窗")
-                return True
-        cands = [n for n in nodes if n.clickable and n.cls == "ImageView" and valid_box(n.bounds)
-                 and center(n.bounds)[0] > w * 0.7 and center(n.bounds)[1] > h * 0.7]
-        if cands:
-            n = min(cands, key=lambda x: (x.bounds[2] - x.bounds[0]) * (x.bounds[3] - x.bounds[1]))
-            tap(*center(n.bounds))
-            log("  关闭首页定位引导弹窗")
-            return True
+    if any("开启定位服务" in (n.text + n.desc) and valid_box(n.bounds) for n in nodes):
+        return False
     for n in nodes:
         if not n.clickable or not valid_box(n.bounds):
             continue
