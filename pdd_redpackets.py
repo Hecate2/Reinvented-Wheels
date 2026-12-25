@@ -777,8 +777,16 @@ def scroll_list_to_top():
     last_sig = None
     same = 0
     for _ in range(12):
-        shot = recognize_shot()
+        shot = recognize_shot_with_data()
+        if shot and is_reward_popup(shot[2]):
+            if dismiss_reward_popup(shot):
+                last_sig = None
+                same = 0
+                continue
+            time.sleep(0.5)
+            continue
         lines = shot[2] if shot else []
+        w, h = (shot[0], shot[1]) if shot else screen_size()
         top_box = find_ocr_text_box(lines, lambda c, raw: c == "顶部")
         if top_box:
             x, y = center(top_box)
@@ -794,7 +802,7 @@ def scroll_list_to_top():
                 my = (y1 + y2) / 2.0
                 if 300 < my < 650 and ("全场通用" in compact or "仅剩" in compact):
                     return snapshot_from_shot(shot)
-            cards = parse_cards_from_lines(lines, shot[0], shot[1])
+            cards = parse_cards_from_lines(lines, w, h)
             sig = cards_signature(cards)
         else:
             sig = None
@@ -845,7 +853,9 @@ def take_recent_list_snapshot(max_age=1.5, consume=False):
 def snapshot_from_shot(shot):
     if not shot:
         return None
-    w, h, lines = shot
+    w, h, lines = shot[0], shot[1], shot[2]
+    if is_reward_popup(lines):
+        return None
     if not is_ocr_list(lines):
         return None
     cards = parse_cards_from_lines(lines, w, h)
@@ -853,7 +863,7 @@ def snapshot_from_shot(shot):
     return _remember_list_snapshot(snap)
 
 
-def recognize_shot():
+def recognize_shot_with_data():
     cap = capture_png()
     if not cap:
         return None
@@ -862,25 +872,40 @@ def recognize_shot():
         lines = meituan_ocr.recognize(data, w, h)
     except Exception as e:
         log(f"  OCR 失败：{e}")
-        return w, h, []
-    return w, h, lines
+        return w, h, [], data
+    return w, h, lines, data
+
+
+def recognize_shot():
+    shot = recognize_shot_with_data()
+    if not shot:
+        return None
+    return shot[0], shot[1], shot[2]
 
 
 def get_list_snapshot():
     """读取当前红包列表。优先识别截图 OCR，必要时回退 uiautomator dump。"""
-    shot = recognize_shot()
-    if shot is None:
+    global _LAST_LIST_SNAP
+    for attempt in range(3):
+        shot = recognize_shot_with_data()
+        if shot is None:
+            return None
+        w, h, lines, _data = shot
+        if is_reward_popup(lines):
+            _LAST_LIST_SNAP = None
+            if attempt < 2 and dismiss_reward_popup(shot):
+                continue
+            return None
+        if is_ocr_list(lines):
+            cards = parse_cards_from_lines(lines, w, h)
+            snap = ListSnapshot("ocr", cards, cards_signature(cards), tuple(lines), (w, h))
+            return _remember_list_snapshot(snap)
+        nodes = get_ui_nodes(timeout=5)
+        if nodes and is_list_nodes(nodes):
+            cards = parse_cards(nodes)
+            snap = ListSnapshot("xml", cards, cards_signature(cards))
+            return _remember_list_snapshot(snap)
         return None
-    w, h, lines = shot
-    if is_ocr_list(lines):
-        cards = parse_cards_from_lines(lines, w, h)
-        snap = ListSnapshot("ocr", cards, cards_signature(cards), tuple(lines), (w, h))
-        return _remember_list_snapshot(snap)
-    nodes = get_ui_nodes(timeout=5)
-    if nodes and is_list_nodes(nodes):
-        cards = parse_cards(nodes)
-        snap = ListSnapshot("xml", cards, cards_signature(cards))
-        return _remember_list_snapshot(snap)
     return None
 
 
@@ -894,13 +919,27 @@ def observe_page(ui_timeout=5):
     global _LAST_LIST_SNAP
     if pkg and pkg != PKG:
         return obs
-    shot = recognize_shot()
+    shot = None
+    for attempt in range(4):
+        shot = recognize_shot_with_data()
+        if shot is None:
+            _LAST_LIST_SNAP = None
+            a = (act or "").lower()
+            obs["page"] = "secure_page" if "newpageactivity" in a else "unknown"
+            return obs
+        w, h, lines, _data = shot
+        if is_reward_popup(lines):
+            _LAST_LIST_SNAP = None
+            if attempt < 3 and dismiss_reward_popup(shot):
+                continue
+            obs["size"] = (w, h)
+            obs["lines"] = lines
+            obs["page"] = "popup"
+            return obs
+        break
     if shot is None:
-        _LAST_LIST_SNAP = None
-        a = (act or "").lower()
-        obs["page"] = "secure_page" if "newpageactivity" in a else "unknown"
         return obs
-    w, h, lines = shot
+    w, h, lines = shot[0], shot[1], shot[2]
     obs["size"] = (w, h)
     obs["lines"] = lines
     if is_ocr_list(lines):
@@ -970,6 +1009,123 @@ def find_safe_close_box(lines):
         if compact in SAFE_CLOSE_EXACT:
             return x1, y1, x2, y2, compact
     return None
+
+
+def is_reward_popup(lines):
+    """识别领取成功的优惠券弹窗（它覆盖在列表上，后台列表仍会被 OCR 看到）。"""
+    if not lines:
+        return False
+    joined = "".join(compact_text(t) for _, _, _, _, t in lines if t)
+    if "成功领取" in joined and "红包" in joined and ("恭喜" in joined or "今日" in joined):
+        return True
+    if "额外得" in joined and "优惠券" in joined:
+        return True
+    if "去使用" in joined and ("后失效" in joined or "指定场景通用" in joined):
+        return True
+    return False
+
+
+def _decode_png_rgb(data):
+    try:
+        import io
+        import numpy as np
+        from PIL import Image
+        return np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
+    except Exception:
+        pass
+    try:
+        import cv2
+        import numpy as np
+        arr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if arr is not None:
+            return arr[:, :, ::-1]
+    except Exception:
+        pass
+    return None
+
+
+def find_popup_close_point(data, w, h, lines):
+    """从当前截图的像素中定位领奖弹窗右上角的白色圆形 X 按钮。"""
+    marker_ys = []
+    for x1, y1, x2, y2, t in lines or []:
+        c = compact_text(t)
+        if any(k in c for k in ("成功领取", "额外得", "去使用", "后失效", "指定场景通用")):
+            marker_ys.append(y1)
+    top_marker = min(marker_ys) if marker_ys else int(h * 0.33)
+    y_lo = max(0, int(h * 0.10))
+    y_hi = min(h - 1, top_marker - max(2, int(h * 0.003)), int(h * 0.55))
+    x_lo = int(w * 0.5)
+    arr = _decode_png_rgb(data) if data else None
+    if arr is not None and arr.ndim == 3 and y_hi > y_lo + 8:
+        try:
+            import numpy as np
+            sub = arr[y_lo:y_hi, x_lo:w]
+            if sub.size:
+                brightness = sub.min(axis=2)
+                min_size = max(10, int(w * 0.015))
+                max_size = int(w * 0.18)
+                for thr in (205, 195, 185, 175):
+                    ys, xs = np.where(brightness >= thr)
+                    if len(xs) < 5:
+                        continue
+                    pts = set(zip(ys.tolist(), xs.tolist()))
+                    best = None
+                    while pts:
+                        seed = pts.pop()
+                        stack = [seed]
+                        comp = [seed]
+                        while stack:
+                            cy, cx = stack.pop()
+                            for dy in (-1, 0, 1):
+                                ny = cy + dy
+                                for dx in (-1, 0, 1):
+                                    if not dx and not dy:
+                                        continue
+                                    nb = (ny, cx + dx)
+                                    if nb in pts:
+                                        pts.remove(nb)
+                                        stack.append(nb)
+                                        comp.append(nb)
+                        cy0 = min(p[0] for p in comp)
+                        cy1 = max(p[0] for p in comp)
+                        cx0 = min(p[1] for p in comp)
+                        cx1 = max(p[1] for p in comp)
+                        bw = cx1 - cx0 + 1
+                        bh = cy1 - cy0 + 1
+                        if not (min_size <= bw <= max_size and min_size <= bh <= max_size):
+                            continue
+                        if not (0.5 <= bw / float(bh) <= 2.0):
+                            continue
+                        area = len(comp)
+                        if best is None or area > best[0]:
+                            best = (area, (cx0 + cx1) / 2.0 + x_lo,
+                                    (cy0 + cy1) / 2.0 + y_lo)
+                    if best is not None:
+                        return int(round(best[1])), int(round(best[2]))
+        except Exception:
+            pass
+    # 极端兜底：仍按当前屏幕尺寸落在该弹窗右上角区域
+    return int(round(w * 0.848)), int(round(h * 0.282))
+
+
+def dismiss_reward_popup(shot):
+    """若当前是领奖后的优惠券弹窗，点击右上角 X 关闭。返回是否已点击。"""
+    global _LAST_LIST_SNAP
+    if not shot:
+        return False
+    w, h, lines = shot[0], shot[1], shot[2]
+    if not is_reward_popup(lines):
+        return False
+    data = shot[3] if len(shot) >= 4 else None
+    _LAST_LIST_SNAP = None
+    x, y = find_popup_close_point(data, w, h, lines)
+    x = max(0, min(w - 1, int(x)))
+    y = max(0, min(h - 1, int(y)))
+    log(f"  关闭领奖弹窗（点击右上角 X：{x},{y}）")
+    tap(x, y)
+    time.sleep(1.0)
+    _LAST_LIST_SNAP = None
+    return True
 
 
 def do_vertical_swipe():
