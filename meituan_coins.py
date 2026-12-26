@@ -5,8 +5,9 @@
 选美团界面显示带奖励徽标的卡（不因 JSON 已有 rewarded/skipped 记录跳过，仅按本轮内存去重）→
 启动后不点屏幕，累计停留时间（含广告页、排除外部 App）→ 双击返回 → 立即截图 OCR 捕获“任务完成 +N”toast；
 第 1 次未领到则先记入内存并立即原地重试，不重启美团；连续 2 次未领到才 force-stop 重启美团，
-重新进入游戏区扫描验证徽标是否消失，仍在则跳过。遇到“需要重启游戏才能更新”提示时，等停留时间足够后
-再点确认并立即退出。已处理记录按天保存在 meituan_coins_state.json。
+随后回到游戏区顶部照常扫描（不假设重启后仍会给出原游戏列表，本轮不再重试该卡）。
+遇到“需要重启游戏才能更新”提示时，等停留时间足够后再点确认并立即退出。
+已处理记录按天保存在 meituan_coins_state.json。
 
 用法：
     python3 meituan_coins.py [--refresh] [--dry-run] [--max-games N]
@@ -756,22 +757,6 @@ def is_zone_screen(screen):
         if REWARD_RE.fullmatch(t):
             badges += 1
     return play_count >= 2 or badges >= 1
-
-
-def at_zone_top(screen):
-    """当前画面是否在游戏区顶部（最近在玩/好游推荐 可见）。"""
-    for n in screen.nodes:
-        if valid_box(n.bounds) and n.text in ("最近在玩", "好游推荐"):
-            cy = center(n.bounds)[1]
-            if screen.top - 40 <= cy <= screen.bottom:
-                return True
-    lo, hi = max(0, screen.top - 30), screen.bottom
-    for l in screen.lines:
-        cy = center(l)[1]
-        t = l[4].strip().replace(" ", "")
-        if lo <= cy <= hi and ("最近在玩" in t or "好游推荐" in t):
-            return True
-    return False
 
 
 def screen_signature(screen):
@@ -1552,7 +1537,7 @@ class ZoneScanner:
 def find_next_card(scanner, done, max_steps=30, miss_limit=5):
     """从当前位置向下扫描，返回第一张本轮未处理过的奖励卡；连续 5 次无奖励卡则返回 None。
 
-    done 是本轮内存中已处理完的卡（不读取 JSON 历史记录）；刷新验证时传 miss_limit=None。
+    done 是本轮内存中已处理完的卡（不读取 JSON 历史记录）。
     """
     misses = 0
     prev_sig = None
@@ -1608,72 +1593,6 @@ def find_next_card(scanner, done, max_steps=30, miss_limit=5):
         time.sleep(1.0)
     log("  扫描步数达到上限")
     return None
-
-
-def verify_card_presence(scanner, done, target):
-    """重启美团刷新后，从顶部扫描确认 target 的奖励徽标是否仍存在。
-
-    返回 (status, other_eligible, at_top)：
-    - status: present（仍可领）/ gone（确认到底仍未发现）/ unknown（扫描失败）
-    - other_eligible: 扫描途中是否看到本轮尚未处理的可领奖励卡
-    - at_top: 扫描结束时是否仍停在顶部（没有滑动过）
-    """
-    scanner.current_seconds = None
-    moved = False
-    had_other = False
-    prev_sig = None
-    same_confirmed = False
-    top_tries = 0
-    top_checked = False
-    pending = take_recent_zone_screen(2.0)
-    for _ in range(40):
-        if pending is not None:
-            screen, pending = pending, None
-        else:
-            screen = grab_screen()
-        if screen is None:
-            return "unknown", had_other, not moved
-        if not is_zone_screen(screen):
-            if not ensure_game_zone():
-                return "unknown", had_other, not moved
-            pending = take_recent_zone_screen(2.0)
-            continue
-        if not top_checked:
-            if at_zone_top(screen) or top_tries >= 2:
-                top_checked = True
-            else:
-                log("  刷新验证：当前不在顶部，先回到顶部")
-                top_tries += 1
-                scroll_to_top()
-                scanner.reset()
-                moved = True
-                continue
-        cards, scanner.current_seconds = parse_reward_cards(screen, scanner.current_seconds)
-        found = None
-        for c in cards:
-            if same_card(c, target):
-                found = c
-            elif not card_seen(done, c):
-                had_other = True
-        if found is not None:
-            log(f"  刷新验证：原卡仍在「{found.title}」")
-            return "present", had_other, not moved
-        sig = screen_signature(screen)
-        if signature_same(sig, prev_sig):
-            if same_confirmed:
-                log("  刷新验证：已到页面底部，原卡徽标已消失")
-                return "gone", had_other, not moved
-            same_confirmed = True
-            scroll_next(screen)
-            time.sleep(1.0)
-            continue
-        same_confirmed = False
-        prev_sig = sig
-        moved = True
-        scroll_next(screen)
-        time.sleep(1.0)
-    log("  刷新验证：扫描步数达到上限")
-    return "unknown", had_other, not moved
 
 
 def scan_all_cards(scanner):
@@ -1838,39 +1757,18 @@ def main():
                 card = next_card()
                 continue
 
-        # 连续 2 次未领到：重启美团进程，重新进入游戏区验证徽标是否消失
-        log(f"  「{card.title}」连续 2 次未领到，重启美团进程刷新验证")
+        # 连续 2 次未领到：重启美团进程，之后不再找原卡，直接从顶部照常刷游戏
+        record_card(st, card, "skipped", 0)
+        done.add(card_key(card))
+        processed += 1
+        log(f"  「{card.title}」连续 2 次未领到，重启美团进程后从头开始刷游戏")
         if not ensure_game_zone(refresh=True):
             log("  重启后无法进入游戏区，结束")
             break
-        status, other, at_top = verify_card_presence(scanner, done, card)
-        if status == "unknown":
-            log("  刷新验证失败，未更新记录，结束")
-            break
-        if status == "present":
-            record_card(st, card, "skipped", 0)
-            done.add(card_key(card))
-            processed += 1
-            log(f"  - 重启后仍显示可领，跳过「{card.title}」")
-            if other:
-                if not at_top:
-                    scroll_to_top()
-                scanner.reset()
-                card = find_next_card(scanner, done, max_steps=40, miss_limit=None)
-            else:
-                card = next_card()
-            continue
-        # status == "gone"：徽标消失，判定到账
-        reward = card.reward
-        complete_reward(card, reward)
-        if not other:
-            log(f"  刷新后原卡徽标已消失，判定到账 +{reward}；未发现其他未领奖励卡")
-            break
-        log(f"  刷新后原卡徽标已消失，判定到账 +{reward}；继续处理其他未领卡")
-        if not at_top:
-            scroll_to_top()
+        scroll_to_top()
         scanner.reset()
-        card = find_next_card(scanner, done, max_steps=40, miss_limit=None)
+        card = next_card()
+        continue
 
     rewarded_today = [v for v in st["games"].values() if v.get("status") == "rewarded"]
     log(f"本次完成 {session_count} 个游戏，本次 +{session_coins} 币；"
