@@ -1018,9 +1018,23 @@ def is_reward_popup(lines):
     joined = "".join(compact_text(t) for _, _, _, _, t in lines if t)
     if "成功领取" in joined and "红包" in joined and ("恭喜" in joined or "今日" in joined):
         return True
-    if "额外得" in joined and "优惠券" in joined:
-        return True
     if "去使用" in joined and ("后失效" in joined or "指定场景通用" in joined):
+        return True
+    # “额外得 X 折优惠券”也是红包列表顶部进度横幅的固定文案
+    # （如“再领N个红包，额外得5折优惠券”），只检查屏幕中下方的弹窗正文。
+    h = screen_size()[1]
+    body_parts = []
+    for _, y1, _, y2, t in lines:
+        c = compact_text(t)
+        if not c:
+            continue
+        if "再领" in c and "红包" in c:
+            continue
+        if (y1 + y2) / 2.0 < h * 0.15:
+            continue
+        body_parts.append(c)
+    body = "".join(body_parts)
+    if "额外得" in body and "优惠券" in body:
         return True
     return False
 
