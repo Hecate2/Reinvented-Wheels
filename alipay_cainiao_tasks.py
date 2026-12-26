@@ -445,6 +445,48 @@ def find_visible_text(root, predicate, min_y_ratio=0.0, max_y_ratio=1.0):
     return None, None
 
 
+def wait_task_page(timeout=8):
+    """轮询等待任务页加载完成。"""
+    root = None
+    end = time.time() + timeout
+    while time.time() < end:
+        root = dump_tree(timeout=6)
+        if root is not None and is_task_page(root):
+            return root
+        time.sleep(0.8)
+    return root
+
+
+def is_cainiao_home(root):
+    if root is None:
+        return False
+    text = " ".join(text_of(e) + " " + desc_of(e) for e in root.iter("node"))
+    return "全网包裹一键查" in text or "全部任务" in text
+
+
+def wait_cainiao_home_loaded(timeout=16):
+    """等待菜鸟小程序首页加载完成（骨架屏时下拉刷新），返回含“全部任务”的 root。"""
+    w, h = screen_size()
+    deadline = time.time() + timeout
+    last_swipe = 0.0
+    root = None
+    while time.time() < deadline:
+        root = dump_tree(timeout=6)
+        if root is not None and is_task_page(root):
+            return root
+        box, _ = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
+        if box:
+            return root
+        if time.time() - last_swipe >= 3.0:
+            log("  菜鸟小程序首页加载中，下拉刷新...")
+            swipe(w // 2, int(h * 0.30), w // 2, int(h * 0.62), 600)
+            last_swipe = time.time()
+            time.sleep(1.5)
+        else:
+            time.sleep(1.0)
+    return root
+
+
 def open_cash_page():
     """从支付宝首页或菜鸟小程序首页进入“现金活动会场”。"""
     log("进入菜鸟“现金活动会场”...")
@@ -458,13 +500,19 @@ def open_cash_page():
         root = dump_tree(timeout=8)
         if root is not None and is_task_page(root):
             return root
-        # 已在菜鸟小程序首页：优先点“全部任务”
+        # 已在菜鸟小程序首页但内容还没加载：等待/下拉刷新
+        if is_cainiao_home(root):
+            box, _ = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
+            if not box:
+                root = wait_cainiao_home_loaded()
+                if root is not None and is_task_page(root):
+                    return root
+        # 菜鸟小程序首页：点“全部任务”
         box, label = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
         if box:
             log(f"  点击“{label}”")
             tap(*center(box))
-            time.sleep(2.2)
-            root = dump_tree(timeout=8)
+            root = wait_task_page(timeout=8)
             if root is not None and is_task_page(root):
                 return root
         # 支付宝首页：点“菜鸟”入口
@@ -474,16 +522,15 @@ def open_cash_page():
         if box:
             log(f"  点击“{label}”入口")
             tap(*center(box))
-            time.sleep(2.2)
-            root = dump_tree(timeout=8)
+            time.sleep(1.5)
+            root = wait_cainiao_home_loaded()
             if root is not None and is_task_page(root):
                 return root
             box2, label2 = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
             if box2:
                 log(f"  点击“{label2}”")
                 tap(*center(box2))
-                time.sleep(2.2)
-                root = dump_tree(timeout=8)
+                root = wait_task_page(timeout=8)
                 if root is not None and is_task_page(root):
                     return root
         # 菜鸟首页兜底：点“更多”
@@ -493,8 +540,7 @@ def open_cash_page():
         if box:
             log("  点击“更多”")
             tap(*center(box))
-            time.sleep(2.2)
-            root = dump_tree(timeout=8)
+            root = wait_task_page(timeout=8)
             if root is not None and is_task_page(root):
                 return root
         # XML 不可用时用 OCR 兜底
@@ -509,8 +555,7 @@ def open_cash_page():
                 if b:
                     log(f"  OCR 点击“{name}”")
                     tap(*center(b))
-                    time.sleep(2.2)
-                    root = dump_tree(timeout=8)
+                    root = wait_task_page(timeout=8)
                     if root is not None and is_task_page(root):
                         return root
                     break
@@ -940,6 +985,8 @@ def wait_in_external_app(target_pkg, args, task):
         return
     if meituan_video:
         dwell = args.meituan_wait
+    elif target_pkg == "com.tmall.wireless" or "天猫" in text:
+        dwell = max(args.app_wait, 50.0)  # 天猫加载慢，“福气红包页面”浏览需要更久
     elif "千问" in text or target_pkg == "com.aliyun.tongyi":
         dwell = 3.0  # 千问打开后很快就能完成，不需久等
     else:
@@ -994,7 +1041,9 @@ def jump_button_text(text):
         return True
     if "下载打开" in tt or ("下载" in tt and "打开" in tt and "APP" in tt.upper()):
         return True
-    if re.match(r"^打开(淘宝|天猫|美团|一淘|拼多多|抖音|京东|支付宝|菜鸟)$", tt):
+    if re.match(r"^打开(淘宝|天猫|美团|一淘|拼多多|抖音|京东|支付宝|菜鸟)(APP)?$", tt):
+        return True
+    if re.match(r"^(立即|去)?打开(淘宝|天猫|美团|一淘|拼多多|抖音|京东|支付宝|菜鸟)(APP)?$", tt):
         return True
     return False
 
@@ -1249,11 +1298,11 @@ def inspect_alipay_page():
         btn, label = find_jump_button(root)
         if btn is not None:
             return "jump", root, None, btn, label
-        text = " ".join(text_of(e) for e in root.iter("node"))
+        text = " ".join((t or d) for _, t, d, _ in visible_entries(root))
         if "正在跳转" in text:
             return "redirect", root, None, None, text
         if not text.strip():
-            # 页面还在加载（WebView/小程序过渡），XML 里暂时没有文字
+            # 页面还在加载（WebView/小程序过渡），XML 里暂时没有可见文字
             return "loading", root, None, None, ""
         return "internal", root, None, None, text
     lines = ocr_top_lines(430)
@@ -1317,6 +1366,13 @@ def execute_task(task, args):
             handled = True
             break
         kind, root, lines, btn, label = inspect_alipay_page()
+        # dump_tree / OCR 耗时期间前台可能已切到外部 App，先复查一次
+        pkg = focus()[0]
+        if is_external_pkg(pkg):
+            log(f"  已跳转外部 App：{pkg}")
+            wait_in_external_app(pkg, args, task)
+            handled = True
+            break
         if kind == "loading":
             time.sleep(0.8)
             continue
@@ -1357,6 +1413,12 @@ def execute_task(task, args):
             continue
         if kind == "unknown":
             full = ocr_full_lines()
+            pkg = focus()[0]
+            if is_external_pkg(pkg):
+                log(f"  已跳转外部 App：{pkg}")
+                wait_in_external_app(pkg, args, task)
+                handled = True
+                break
             fulltext = " ".join(t for _, t in lines_to_boxes(full))
             if "可领奖励" in fulltext or "秒后可领" in fulltext:
                 _, detail = do_browse(args)
