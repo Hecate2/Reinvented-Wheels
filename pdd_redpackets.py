@@ -20,10 +20,10 @@ macOS 可回退系统 Vision）。
 用法：
     python3 pdd_redpackets.py [--refresh] [--dry-run] [--max-videos N]
                               [--wait-unlocked] [--max-wait-hours 12]
-                              [--skip-drama] [--drama-seconds 180]
-                              [--drama-retry-seconds 30]
+                              [--skip-drama] [--drama-seconds 300]
+                              [--drama-retry-seconds 300]
                               [--drama-load-seconds 5]
-                              [--watch-timeout 180]
+                              [--watch-timeout 300]
 
 依赖：adb；OCR 用 RapidOCR（pip install rapidocr-onnxruntime）或 macOS Vision。
 """
@@ -1273,6 +1273,7 @@ def watch_video(card, args):
             seen_signal = True
             unknown_since = None
             count, raw = count_info
+            prev_count = last_count
             if last_count != count:
                 if last_count is not None and count > last_count:
                     # 倒计时刷新/换了新任务，重置滑动计时
@@ -1280,6 +1281,12 @@ def watch_video(card, args):
                 last_count = count
                 last_change = now
                 log(f"  倒计时 {count} 秒")
+            if count > 0 and (prev_count is None or count > prev_count):
+                # 任务本身可能就要求看 180 秒以上；按可见倒计时补足预算并留余量
+                needed = now + count + 25
+                cap = start + max(args.watch_timeout + 120, 600)
+                if needed > deadline and deadline < cap:
+                    deadline = min(needed, cap)
             if count <= 0:
                 time.sleep(0.5)
                 continue
@@ -1319,7 +1326,7 @@ def watch_video(card, args):
             log("  长时间未识别到倒计时或领奖提示，退出观看")
             return "unknown", None
         time.sleep(0.4)
-    log(f"  观看超时（{args.watch_timeout} 秒）")
+    log(f"  观看超时（已等待 {time.time() - start:.0f} 秒）")
     return "timeout", None
 
 
@@ -1484,14 +1491,14 @@ def main():
     ap.add_argument("--max-wait-hours", type=float, default=12.0,
                     help="--wait-unlocked 最长等待小时数（默认 12）")
     ap.add_argument("--skip-drama", action="store_true", help="跳过“看短剧领现金”红包")
-    ap.add_argument("--drama-seconds", type=int, default=180,
-                    help="首次短剧尝试的最长观看预算秒数（默认 180）")
-    ap.add_argument("--drama-retry-seconds", type=int, default=30,
-                    help="后续每次短剧尝试的最长观看预算秒数（默认 30）")
+    ap.add_argument("--drama-seconds", type=int, default=300,
+                    help="首次短剧尝试的最长观看预算秒数（默认 300）")
+    ap.add_argument("--drama-retry-seconds", type=int, default=300,
+                    help="后续每次短剧尝试的最长观看预算秒数（默认 300）")
     ap.add_argument("--drama-load-seconds", type=int, default=5,
                     help="每次短剧尝试预留的页面加载秒数（默认 5）")
-    ap.add_argument("--watch-timeout", type=int, default=180,
-                    help="单个视频最长观看秒数（默认 180）")
+    ap.add_argument("--watch-timeout", type=int, default=300,
+                    help="单个视频基础观看超时秒数（默认 300，识别到更长倒计时会自动补足）")
     args = ap.parse_args()
     args.drama_attempts = 0
 
