@@ -166,13 +166,7 @@ def focus():
     return cur or app or ("", "")
 
 
-def wake_screen():
-    sh("input", "keyevent", "KEYCODE_WAKEUP", timeout=8)
-    sh("wm", "dismiss-keyguard", timeout=8)
-
-
 def launch_pkg(pkg, timeout=12):
-    wake_screen()
     adb("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=15)
     deadline = time.time() + timeout
     while time.time() < deadline:

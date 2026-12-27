@@ -156,13 +156,7 @@ def focus():
     return cur or app or ("", "")
 
 
-def wake_screen():
-    sh("input", "keyevent", "KEYCODE_WAKEUP", timeout=8)
-    sh("wm", "dismiss-keyguard", timeout=8)
-
-
 def launch_app():
-    wake_screen()
     adb("shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1", timeout=15)
     deadline = time.time() + 15
     while time.time() < deadline:
@@ -1510,7 +1504,6 @@ def main():
     log(f"OCR 后端：{backend}")
     meituan_ocr.prewarm(False, *screen_size())
 
-    wake_screen()
     pkg, _ = focus()
     if args.refresh or pkg != PKG:
         if args.refresh:
@@ -1640,7 +1633,6 @@ def main():
                 rem = max(0, int(deadline - time.time()))
                 log(f"  仍在等待解锁，剩余 {rem // 60} 分 {rem % 60} 秒")
                 last_log = time.time()
-        wake_screen()
         # 重新打开列表，让页面刷新解锁状态
         back()
         time.sleep(1.2)

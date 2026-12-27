@@ -898,7 +898,6 @@ def recover_env(max_tries=6):
         if pkg == PKG:
             return True
         if not pkg:
-            sh("input", "keyevent", "KEYCODE_WAKEUP")
             time.sleep(0.6)
             continue
         if "permission" in pkg.lower() or "packageinstaller" in pkg.lower():
@@ -1656,7 +1655,6 @@ def main():
         return 1
     log(f"OCR 后端：{backend}")
     meituan_ocr.prewarm(False, *screen_size())
-    sh("input", "keyevent", "KEYCODE_WAKEUP")
 
     st = load_state()
     if not ensure_game_zone(refresh=args.refresh):
