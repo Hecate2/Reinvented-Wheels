@@ -42,7 +42,8 @@ MAX_CAINIAO_REWARD = 0.12
 SYSTEM_PKGS = {
     "com.android.systemui", "com.android.launcher", "com.android.launcher3",
     "com.miui.home", "com.huawei.android.launcher", "com.oppo.launcher",
-    "com.vivo.launcher", "com.google.android.apps.nexuslauncher",
+    "com.vivo.launcher", "com.bbk.launcher2", "com.bbk.launcher",
+    "com.google.android.apps.nexuslauncher",
 }
 
 REWARD_RE = re.compile(r"^\s*\+\s*(\d+(?:\.\d+)?)\s*元\s*$")
@@ -625,6 +626,58 @@ def maybe_checkin(root):
     return root, True
 
 
+def page_text(root):
+    if root is None:
+        return ""
+    return " ".join((text_of(e) or "") + " " + (desc_of(e) or "") for e in root.iter("node"))
+
+
+def settle_alipay_landing(timeout=14):
+    """外部 App 被结束回到支付宝后，部分任务落地页（如淘宝福利购“逛一逛10秒 得奖励”）
+    需要在前台停留倒计时才会显示“任务已完成”并记账，提前返回会丢奖励。
+
+    返回 True 表示页面已自动回到任务列表（调用方不要再按返回键）。
+    """
+    deadline = time.time() + timeout
+    waited = False
+    while time.time() < deadline:
+        pkg, _ = focus()
+        if pkg != ALIPAY_PKG:
+            return False
+        root = dump_tree(timeout=3)
+        if root is not None and is_task_page(root):
+            return True
+        text = page_text(root)
+        done_words = ("任务已完成", "恭喜获得", "领取成功", "奖励已发放")
+        needs_wait = any(k in text for k in done_words)
+        browse_landing = (
+            any(k in text for k in ("逛一逛", "浏览", "观看")) and "得奖励" in text
+        )
+        if not text.strip() or (not needs_wait and not browse_landing):
+            # WebView 文本可能不全，截图 OCR 兜底一次
+            shot = capture_png()
+            if shot:
+                lines = ocr_lines(shot[0], shot[1], shot[2])
+                text = " ".join(t for _, t in lines_to_boxes(lines))
+                needs_wait = any(k in text for k in done_words)
+                browse_landing = (
+                    any(k in text for k in ("逛一逛", "浏览", "观看")) and "得奖励" in text
+                )
+        if needs_wait:
+            log("  支付宝任务落地页显示“任务已完成”，等待记账")
+            time.sleep(1.2)
+            return False
+        if not browse_landing:
+            return False
+        if not waited:
+            log(f"  在支付宝任务跳转页内等待完成（最多 {timeout} 秒）...")
+            waited = True
+        time.sleep(1.5)
+    if waited:
+        log("  支付宝任务跳转页等待超时")
+    return False
+
+
 def return_to_task_page(timeout=12):
     """从外部 App/跳转页/内部页回到任务列表；不会在任务页上误按返回。"""
     deadline = time.time() + timeout
@@ -656,6 +709,9 @@ def return_to_task_page(timeout=12):
             if note != last_note:
                 log(f"  返回任务页（{note}）")
                 last_note = note
+            if settle_alipay_landing():
+                continue
+            deadline = max(deadline, time.time() + 8)
             back()
             backs += 1
             time.sleep(1.0)
@@ -890,7 +946,21 @@ def click_taobao_subsidy(target_pkg):
     """
     log("  在淘宝首页寻找“百亿补贴”入口...")
     w, h = screen_size()
-    for attempt in range(5):
+    # 等淘宝真正进入首页（启动过程会短暂显示欢迎页/被支付宝引导页遮挡）
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        pkg, act = focus()
+        if is_external_pkg(pkg) and pkg != target_pkg:
+            keep_target_foreground(target_pkg)
+            time.sleep(0.8)
+            continue
+        if pkg == ALIPAY_PKG:
+            time.sleep(0.8)
+            continue
+        if pkg == target_pkg and "TBMainActivity" in (act or ""):
+            break
+        time.sleep(0.6)
+    for attempt in range(6):
         pkg, _ = focus()
         if is_external_pkg(pkg) and pkg != target_pkg:
             keep_target_foreground(target_pkg)
@@ -898,14 +968,14 @@ def click_taobao_subsidy(target_pkg):
             # 有时还会停在支付宝跳转页，稍等它拉起淘宝
             time.sleep(0.8)
             continue
-        time.sleep(1.0 if attempt == 0 else 0.7)
+        time.sleep(0.8 if attempt == 0 else 0.7)
         lines = ocr_full_lines()
         cands = app_text_candidates(
             None, lines,
             lambda t, d: t.strip() == "百亿补贴"
             or ("百亿补贴" in t.replace(" ", "") and len(t.strip()) <= 8),
         )
-        cands = [c for c in cands if center(c[0])[1] < h * 0.62]
+        cands = [c for c in cands if h * 0.16 <= center(c[0])[1] < h * 0.62]
         if cands:
             box, label = cands[0]
             log(f"  点击淘宝“{label}”")
@@ -996,14 +1066,22 @@ def wait_in_external_app(target_pkg, args, task):
         ensure_meituan_video(target_pkg)
     log(f"  在 {target_pkg} 停留 {dwell:.0f} 秒（期间监控是否又弹出新 App）...")
     end = time.time() + dwell
+    started = time.time()
     while time.time() < end:
         time.sleep(1.0)
         pkg, _ = focus()
         if not pkg or pkg == target_pkg or pkg in SYSTEM_PKGS:
             continue
         if pkg == ALIPAY_PKG:
-            log("  目标 App 已自行退回支付宝")
-            break
+            # 刚跳转后的 Activity 过渡期 focus 可能短暂回到支付宝，别误判
+            if time.time() - started < 2.5:
+                continue
+            time.sleep(0.6)
+            pkg2, _ = focus()
+            if pkg2 == ALIPAY_PKG:
+                log("  目标 App 已自行退回支付宝")
+                break
+            continue
         popups.add(pkg)
         log(f"  目标 App 弹出其他 App：{pkg}，结束它")
         force_stop(pkg)
