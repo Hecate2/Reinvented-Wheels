@@ -152,17 +152,19 @@ def swipe_list(direction):
 
 
 def focus():
-    """返回前台 (包名, Activity)。"""
+    """返回前台 (包名, Activity)。只看最新的 DISPLAY CONTENTS，忽略 LAST ANR 历史快照。"""
     out = adb("shell", "dumpsys", "window", timeout=10)
+    marker = "WINDOW MANAGER DISPLAY CONTENTS"
+    if marker in out:
+        out = out.rsplit(marker, 1)[-1]
     cur = app = None
     for line in out.splitlines():
-        m = re.search(r" ([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)", line)
-        if not m:
-            continue
         if "mCurrentFocus=" in line:
-            cur = (m.group(1), m.group(2))
+            m = re.search(r" ([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)", line)
+            cur = (m.group(1), m.group(2)) if m else None
         elif "mFocusedApp=" in line:
-            app = (m.group(1), m.group(2))
+            m = re.search(r" ([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)", line)
+            app = (m.group(1), m.group(2)) if m else None
     return cur or app or ("", "")
 
 
@@ -440,6 +442,41 @@ def find_visible_text(root, predicate, min_y_ratio=0.0, max_y_ratio=1.0):
     return None, None
 
 
+def find_alipay_nav_close(root=None):
+    """支付宝内嵌 H5/小程序页面顶部导航：优先右上角“关闭”，其次左上角“返回”。"""
+    w, h = screen_size()
+    close_box = back_box = None
+    if root is not None:
+        for e, t, d, b in visible_entries(root):
+            if not valid_box(b):
+                continue
+            cx, cy = center(b)
+            if cy > h * 0.22:
+                continue
+            label = (d or t).strip()
+            rid = e.attrib.get("resource-id", "")
+            if label == "关闭" and cx > w * 0.6:
+                if close_box is None or b[3] > close_box[3]:
+                    close_box = b
+            elif label == "返回" or rid.endswith("frameLayout_backButton"):
+                if back_box is None:
+                    back_box = b
+            elif label == "返回首页" or rid.endswith("frameLayout_homeButton"):
+                if back_box is None:
+                    back_box = b
+    if close_box or back_box:
+        return close_box or back_box
+    lines = ocr_top_lines(380)
+    for box, t in lines_to_boxes(lines):
+        tt = t.strip()
+        cx, cy = center(box)
+        if tt in ("X", "×", "关闭") and cx > w * 0.72 and cy < h * 0.14:
+            return box
+        if tt in ("返回", "〈", "<") and cx < w * 0.2 and cy < h * 0.14:
+            return box
+    return None
+
+
 def wait_task_page(timeout=8):
     """轮询等待任务页加载完成。"""
     root = None
@@ -690,6 +727,22 @@ def return_to_task_page(timeout=12):
         root = dump_tree(timeout=5)
         if root is not None and is_task_page(root):
             return root
+        if settle_alipay_landing():
+            continue
+        deadline = max(deadline, time.time() + 8)
+        root = dump_tree(timeout=5)
+        if root is not None and is_task_page(root):
+            return root
+        if root is not None and dismiss_page_dialog(root):
+            log("  关闭支付宝页面弹窗")
+            continue
+        nav = find_alipay_nav_close(root)
+        if nav:
+            log(f"  点击页面顶部关闭/返回 {center(nav)}")
+            tap(*center(nav))
+            backs += 1
+            time.sleep(1.2)
+            continue
         if root is None:
             lines = ocr_top_lines(430)
             if top_ocr_says_task(lines):
@@ -699,13 +752,10 @@ def return_to_task_page(timeout=12):
             note = "顶部OCR非任务页"
         else:
             note = "Alipay 非任务页"
-        if backs < 4:
+        if backs < 3:
             if note != last_note:
                 log(f"  返回任务页（{note}）")
                 last_note = note
-            if settle_alipay_landing():
-                continue
-            deadline = max(deadline, time.time() + 8)
             back()
             backs += 1
             time.sleep(1.0)
@@ -797,6 +847,24 @@ def find_swap_box(root):
         if t == "换一换" and safe_task_box(b, w, h):
             return b
     return None
+
+
+def scroll_list_to_top(max_swipes=12):
+    """把任务列表滚回顶部，确保刷新后顶部任务也参与解析。"""
+    w, h = screen_size()
+    root = None
+    for _ in range(max_swipes):
+        root = dump_tree(timeout=7)
+        if root is None or not is_task_page(root):
+            root = recover_task_page()
+        tasks = parse_tasks(root)
+        if tasks:
+            first = tasks[0]
+            if safe_task_box(first.button_box, w, h) or valid_box(first.title_box):
+                return root
+        swipe_list(-1)
+        time.sleep(0.85)
+    return root
 
 
 def bring_swap_into_view(max_scrolls=12):
@@ -1185,44 +1253,71 @@ def media_region_changes():
 
 
 def watch_one_video(timeout=80):
-    """看完一个视频广告：短广告等“已领奖”后关 X；长视频播放完返回；静态页直接返回。"""
+    """看完一个视频/浏览广告：结束后点右上角关闭；需滑屏的浏览广告自动滑屏。"""
+    w, h = screen_size()
     start = time.time()
     saw_countdown = False
     checked_static = False
     claimed = False
+    last_count = None
+    last_count_change = time.time()
+    browsing_mode = False
+    last_swipe = 0.0
     while time.time() - start < timeout:
         lines = ocr_top_lines(430)
         joined = " ".join(t for _, t in lines_to_boxes(lines))
-        if "已领奖" in joined or "已领取" in joined:
+        now = time.time()
+        if "后领奖" in joined or ("秒" in joined and any(
+                k in joined for k in ("奖励", "领奖", "浏览"))):
+            saw_countdown = True
+            m = re.search(r"(\d+)\s*秒", joined)
+            if m:
+                sec = int(m.group(1))
+                if sec != last_count:
+                    last_count = sec
+                    last_count_change = now
+        if "已领奖" in joined or "已领取" in joined \
+                or (saw_countdown and "关闭领取" in joined):
             claimed = True
             break
-        if "后领奖" in joined:
-            saw_countdown = True
-        elapsed = time.time() - start
+        elapsed = now - start
         if not saw_countdown and elapsed >= 2.0 and "关闭领取" in joined:
-            log("  遇到“关闭领取奖励”广告页，返回重试")
-            back()
+            log("  遇到“关闭领取奖励”广告页，点右上角关闭重试")
+            if not close_watch_ad():
+                back()
             time.sleep(1.2)
             return "static"
         if not saw_countdown and elapsed >= 5.0 and not checked_static:
             checked_static = True
             changing = media_region_changes()
             if changing is False:
-                log("  广告页为静态商品页（不计视频进度），返回")
-                back()
+                log("  广告页为静态商品页（不计视频进度），点右上角关闭")
+                if not close_watch_ad():
+                    back()
                 time.sleep(1.2)
                 return "static"
             if changing:
                 log("  检测到长视频广告正在播放...")
+        # 倒计时长时间不动说明是“浏览N秒”广告，需要持续滑屏推进
+        if saw_countdown and not browsing_mode and now - last_count_change >= 4.5:
+            browsing_mode = True
+            log("  检测到需滑屏浏览的广告，自动滑屏...")
+        if browsing_mode and now - last_swipe >= 1.1:
+            swipe(w // 2, int(h * 0.72), w // 2, int(h * 0.35), 450)
+            last_swipe = time.time()
         # 长视频广告约 60 秒，留余量等 75 秒
         if saw_countdown is False and checked_static and elapsed >= 75:
-            log("  长视频广告播放结束，返回任务页")
-            back()
+            log("  长视频广告播放结束，点右上角关闭")
+            if not close_watch_ad():
+                back()
             time.sleep(1.2)
             return "long"
-        time.sleep(1.4)
+        time.sleep(1.0)
     if not claimed:
-        log("  未等到“已领奖”")
+        log("  未等到“已领奖”，关闭当前广告页")
+        if not close_watch_ad():
+            back()
+        time.sleep(1.0)
         return "failed"
     time.sleep(0.5)
     closed = close_watch_ad()
@@ -1297,9 +1392,15 @@ def handle_internal_page(root, args):
     if tapped:
         time.sleep(1.2)
     else:
-        # 无需停留的页面：稍等页面出现后直接返回，通常即可领到奖励
+        # 无需停留的页面：优先点顶部关闭/返回按钮，系统返回键在小程序页可能无效
         time.sleep(0.4)
-        back()
+        root2 = dump_tree(timeout=4)
+        nav = find_alipay_nav_close(root2 if root2 is not None else root)
+        if nav:
+            log("  点击页面顶部关闭/返回")
+            tap(*center(nav))
+        else:
+            back()
         time.sleep(1.0)
     return "Alipay 内页面已处理"
 
@@ -1348,14 +1449,28 @@ def dwell_on_internal_page(dwell_seconds):
             if root is not None and is_task_page(root):
                 log("  页面已自动回到任务列表")
                 return True
+            if root is not None and dismiss_page_dialog(root):
+                log("  关闭页面权限/提示弹窗")
     root = dump_tree(timeout=4)
     if root is not None and is_task_page(root):
         log("  页面已自动回到任务列表")
         return True
+    if root is not None and dismiss_page_dialog(root):
+        log("  关闭页面权限/提示弹窗")
+        time.sleep(1.0)
+        root = dump_tree(timeout=4)
+        if root is not None and is_task_page(root):
+            log("  页面已自动回到任务列表")
+            return True
     if top_ocr_says_task():
         return True
-    back()
-    time.sleep(1.0)
+    nav = find_alipay_nav_close(root)
+    if nav:
+        log("  点击页面顶部关闭/返回")
+        tap(*center(nav))
+    else:
+        back()
+    time.sleep(1.2)
     return False
 
 
@@ -1566,6 +1681,7 @@ def main():
     if root is None or not is_task_page(root):
         log("未能进入菜鸟“现金活动会场”")
         return 1
+    root = scroll_list_to_top()
     if not args.dry_run:
         root, checked = maybe_checkin(root)
         if checked and (root is None or not is_task_page(root)):
@@ -1615,6 +1731,7 @@ def main():
                         break
                 root = recover_task_page()
             swaps += 1
+            root = scroll_list_to_top()
             continue
         task = candidates[0]
         tried.add(task.key())
