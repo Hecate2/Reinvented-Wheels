@@ -14,7 +14,7 @@
     页面并重新进入红包列表。
 
 不依赖任何大模型视觉能力：列表优先 uiautomator dump，失败时用本机 OCR；
-视频页的倒计时/领奖提示使用 OCR（复用 meituan_ocr.py，优先 RapidOCR，
+视频页的倒计时/领奖提示使用 OCR（复用 app_ocr.py，优先 RapidOCR，
 macOS 可回退系统 Vision）。
 
 用法：
@@ -41,7 +41,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
-import meituan_ocr
+import app_ocr
 
 PKG = "com.xunmeng.pinduoduo"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -863,7 +863,7 @@ def recognize_shot_with_data():
         return None
     data, w, h = cap
     try:
-        lines = meituan_ocr.recognize(data, w, h)
+        lines = app_ocr.recognize(data, w, h)
     except Exception as e:
         log(f"  OCR 失败：{e}")
         return w, h, [], data
@@ -1497,12 +1497,12 @@ def main():
     args.drama_attempts = 0
 
     ensure_ocr_interpreter()
-    backend = meituan_ocr.backend_name()
+    backend = app_ocr.backend_name()
     if not backend:
         log("没有可用的 OCR 后端：请先 pip install rapidocr-onnxruntime")
         return 1
     log(f"OCR 后端：{backend}")
-    meituan_ocr.prewarm(False, *screen_size())
+    app_ocr.prewarm(False, *screen_size())
 
     pkg, _ = focus()
     if args.refresh or pkg != PKG:

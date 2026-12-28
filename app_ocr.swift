@@ -1,5 +1,5 @@
 // 用 macOS Vision 框架识别截图中的文字，输出 "x1,y1,x2,y2<TAB>文字"。
-// 由 meituan_ocr.py 自动调用 swiftc 编译并运行。
+// 由 app_ocr.py 自动调用 swiftc 编译并运行。
 import Foundation
 import Vision
 import AppKit

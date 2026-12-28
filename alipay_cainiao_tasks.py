@@ -14,7 +14,7 @@
     当前所有可做任务都尝试完后，才谨慎点“换一换”，并限制次数。
 
 不依赖大模型视觉：列表/坐标优先 uiautomator dump，动态浏览页用本机 OCR 兜底
-（复用 meituan_ocr.py，优先 RapidOCR，macOS 可回退系统 Vision）。
+（复用 app_ocr.py，优先 RapidOCR，macOS 可回退系统 Vision）。
 
 用法：
     python3 alipay_cainiao_tasks.py [--dry-run] [--max-tasks N]
@@ -33,7 +33,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
-import meituan_ocr
+import app_ocr
 
 ALIPAY_PKG = "com.eg.android.AlipayGphone"
 UI_XML = "/sdcard/cainiao_tasks_ui.xml"
@@ -384,7 +384,7 @@ def classify_task(task):
 
 def ocr_lines(data, w, h):
     try:
-        return meituan_ocr.recognize(data, w, h)
+        return app_ocr.recognize(data, w, h)
     except Exception as exc:
         log(f"  OCR 失败：{exc}")
         return []

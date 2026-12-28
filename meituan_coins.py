@@ -14,7 +14,7 @@
 
 依赖：adb；OCR 用 RapidOCR（pip install rapidocr-onnxruntime）。若当前 python 没有 rapidocr，
 脚本会自动尝试 /usr/bin/python3、/tmp/mtocr/bin/python（也可用环境变量 MEITUAN_COINS_PYTHON 指定）。
-macOS 无 RapidOCR 时回退系统 Vision（meituan_ocr.swift）。
+macOS 无 RapidOCR 时回退系统 Vision（app_ocr.swift）。
 """
 import argparse
 import concurrent.futures
@@ -28,7 +28,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
-import meituan_ocr
+import app_ocr
 
 PKG = "com.sankuai.meituan"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -211,7 +211,7 @@ def _shot_and_ocr(accurate=False):
         return 0, 0, []
     data, w, h = cap
     try:
-        lines = meituan_ocr.recognize(data, w, h, accurate)
+        lines = app_ocr.recognize(data, w, h, accurate)
     except Exception as e:
         log(f"  OCR 失败：{e}")
         return w, h, None
@@ -1394,7 +1394,7 @@ def read_reward_toast():
             shots.append(cap)
     for data, w, h in shots:
         try:
-            lines = meituan_ocr.recognize(data, w, h, False)
+            lines = app_ocr.recognize(data, w, h, False)
         except Exception as e:
             log(f"  toast OCR 失败：{e}")
             continue
@@ -1649,12 +1649,12 @@ def main():
     args = ap.parse_args()
 
     ensure_ocr_interpreter()
-    backend = meituan_ocr.backend_name()
+    backend = app_ocr.backend_name()
     if not backend:
         log("没有可用的 OCR 后端：请先 pip install rapidocr-onnxruntime")
         return 1
     log(f"OCR 后端：{backend}")
-    meituan_ocr.prewarm(False, *screen_size())
+    app_ocr.prewarm(False, *screen_size())
 
     st = load_state()
     if not ensure_game_zone(refresh=args.refresh):

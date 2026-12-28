@@ -2,7 +2,7 @@
 """OCR 后端：优先 RapidOCR（PaddleOCR 模型 + ONNX Runtime，CPU 可跑，Windows/macOS/Linux 通用）。
 
 装法：pip install rapidocr-onnxruntime
-macOS 上若没有 RapidOCR，可退回系统 Vision（meituan_ocr.swift）。
+macOS 上若没有 RapidOCR，可退回系统 Vision（app_ocr.swift）。
 
 返回格式：[(x1, y1, x2, y2, 文字), ...]，按从上到下、从左到右排序。
 默认配置已针对游戏区里小字号的 "+10" 徽标调过参数；accurate=True 时保留更大分辨率，速度较慢。
@@ -21,7 +21,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VISION_SRC = os.path.join(HERE, "meituan_ocr.swift")
+VISION_SRC = os.path.join(HERE, "app_ocr.swift")
 TMP = os.path.join(tempfile.gettempdir(), "meituan_coins")
 VISION_BIN = os.path.join(TMP, "ocr_vision")
 
