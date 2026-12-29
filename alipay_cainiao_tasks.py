@@ -11,8 +11,9 @@
     跳到其他 App 的任务等待一段时间后用 am force-stop 结束它回到支付宝；
     等待期间如果目标 App 又弹出别的新 App，也会把新 App 杀掉并拉回目标 App；
     任务完成后槽位会替换成新任务，脚本每次重新解析 →
-    当前所有可做任务都尝试完后，才谨慎点“换一换”；
-    仅当连续 3 次“换一换”都没有刷出新的可做任务时才退出。
+    当前所有可做任务都尝试完后，才谨慎点“换一换”：处理可能的确认弹窗、
+    等待列表刷新并滚回顶部重新解析全部任务；仅当连续 3 次“换一换”
+    都没有刷出新的可做任务时才退出。
 
 不依赖大模型视觉：列表/坐标优先 uiautomator dump，动态浏览页用本机 OCR 兜底
 （复用 app_ocr.py，优先 RapidOCR，macOS 可回退系统 Vision）。
@@ -785,6 +786,20 @@ def page_signature(root):
     return tuple((t.slot, t.title, t.reward_text, t.title_box) for t in tasks)
 
 
+def task_content_signature(tasks):
+    """任务列表内容签名（不含坐标，用于判断换一换后列表是否真的刷新）。"""
+    return tuple((t.slot, t.title, t.subtitle, t.reward_text, t.status) for t in tasks)
+
+
+def untried_doable_tasks(tasks, tried):
+    out = []
+    for t in tasks:
+        elig, _ = classify_task(t)
+        if elig and is_actionable(t) and t.key() not in tried:
+            out.append(t)
+    return out
+
+
 def locate_task(tasks, key, slot_hint=None):
     matches = [t for t in tasks if t.key() == key]
     if not matches:
@@ -850,22 +865,188 @@ def find_swap_box(root):
     return None
 
 
-def scroll_list_to_top(max_swipes=12):
+def find_swap_confirm(root):
+    """识别“换一换”二次确认弹窗的确认按钮（即使弹窗覆盖在任务页之上）。"""
+    if root is None:
+        return None, ""
+    cancel_boxes = []
+    candidates = []
+    swap_boxes = []
+    for e, t, d, b in visible_entries(root):
+        if not valid_box(b):
+            continue
+        label = (t or d).strip()
+        if label in ("取消", "暂不", "再想想", "不了"):
+            cancel_boxes.append(b)
+        elif label in (
+            "确认", "确定", "继续", "确认换一换", "确定换一换",
+            "立即换一换", "继续换一换", "再换一次",
+        ):
+            candidates.append((b, label))
+        elif label == "换一换":
+            swap_boxes.append((b, label))
+    on_task_page = is_task_page(root)
+    if candidates:
+        # 任务页上看不到“取消”按钮时只接受明确确认文案，避免误点任务按钮
+        if not cancel_boxes and on_task_page:
+            candidates = [c for c in candidates if c[1] != "继续"]
+        if candidates:
+            if cancel_boxes:
+                cb = cancel_boxes[0]
+                candidates.sort(key=lambda c: abs(center(c[0])[1] - center(cb)[1]))
+            else:
+                candidates.sort(key=lambda c: center(c[0])[1])
+            return candidates[0]
+    # 有些弹窗确认按钮仍写“换一换”：有取消按钮时选与取消同一行；
+    # 若确认页本身不是任务页（看不到“现金活动会场”），也可直接点。
+    if swap_boxes and (cancel_boxes or not on_task_page):
+        if cancel_boxes:
+            cb = cancel_boxes[0]
+            swap_boxes.sort(key=lambda c: abs(center(c[0])[1] - center(cb)[1]))
+        else:
+            swap_boxes.sort(key=lambda c: center(c[0])[1])
+        return swap_boxes[0]
+    return None, ""
+
+
+def list_top_visible(tasks, w=None, h=None):
+    """首个任务的奖励/标题行完整落在内容区内，才算真正滚到顶部。"""
+    if w is None or h is None:
+        w, h = screen_size()
+    if not tasks:
+        return False
+    tb = tasks[0].title_box
+    if not valid_box(tb):
+        return False
+    cy = center(tb)[1]
+    return (
+        tb[0] >= 0 and tb[2] <= w and tb[1] >= 0
+        and int(h * 0.105) <= cy <= int(h * 0.905)
+    )
+
+
+def scroll_list_to_top(max_swipes=12, root=None):
     """把任务列表滚回顶部，确保刷新后顶部任务也参与解析。"""
     w, h = screen_size()
-    root = None
-    for _ in range(max_swipes):
-        root = dump_tree(timeout=7)
-        if root is None or not is_task_page(root):
-            root = recover_task_page()
+    last_sig = None
+    stuck = 0
+    swipes = 0
+    idle_waits = 0
+    while swipes < max_swipes and idle_waits < 8:
+        if root is None:
+            root = dump_tree(timeout=7)
+            if root is None or not is_task_page(root):
+                root = recover_task_page()
         tasks = parse_tasks(root)
-        if tasks:
-            first = tasks[0]
-            if safe_task_box(first.button_box, w, h) or valid_box(first.title_box):
+        if not tasks:
+            # 刷新/加载中不要盲目下拉（顶部下拉可能触发页面重载）
+            idle_waits += 1
+            time.sleep(0.6)
+            root = None
+            continue
+        idle_waits = 0
+        if list_top_visible(tasks, w, h):
+            return root
+        sig = page_signature(root)
+        if sig == last_sig:
+            stuck += 1
+            if stuck >= 2:
                 return root
+        else:
+            stuck = 0
+            last_sig = sig
         swipe_list(-1)
+        swipes += 1
         time.sleep(0.85)
+        root = None
     return root
+
+
+def wait_after_swap(before_sig, tried, timeout=25.0):
+    """换一换后处理确认弹窗并等待列表刷新。
+
+    返回 (root, tasks, new_candidates, refreshed)。refreshed=True 表示已观测到
+    列表内容发生变化（或出现新可做任务）；False 表示等待期间未检测到刷新。
+    """
+    deadline = time.time() + timeout
+    root = None
+    last_tasks_sig = None
+    stable_changed = 0
+    non_task = 0
+    dump_fail = 0
+    while time.time() < deadline:
+        root = dump_tree(timeout=6)
+        if root is None:
+            # 刷新动画期间 uiautomator dump 可能失败，先重试，不立刻返回/跳转
+            dump_fail += 1
+            if dump_fail >= 2:
+                pkg, _ = focus()
+                if pkg and pkg != ALIPAY_PKG:
+                    root = recover_task_page()
+                    deadline = max(deadline, time.time() + 8.0)
+                dump_fail = 0
+            time.sleep(0.8)
+            continue
+        dump_fail = 0
+
+        if dismiss_page_dialog(root):
+            log("  关闭换一换后的提示弹窗")
+            non_task = 0
+            last_tasks_sig = None
+            stable_changed = 0
+            continue
+
+        box, label = find_swap_confirm(root)
+        if box:
+            log(f"  点击换一换确认“{label}”")
+            tap(*center(box))
+            time.sleep(1.2)
+            deadline = max(deadline, time.time() + 12.0)
+            non_task = 0
+            last_tasks_sig = None
+            stable_changed = 0
+            continue
+
+        if not is_task_page(root):
+            non_task += 1
+            pkg, _ = focus()
+            if pkg and pkg != ALIPAY_PKG:
+                root = recover_task_page()
+                non_task = 0
+                deadline = max(deadline, time.time() + 8.0)
+            elif non_task >= 4:
+                log("  换一换后页面异常，返回任务列表...")
+                root = recover_task_page()
+                non_task = 0
+                deadline = max(deadline, time.time() + 8.0)
+            time.sleep(0.8)
+            continue
+        non_task = 0
+
+        tasks = parse_tasks(root)
+        if not tasks:
+            time.sleep(0.8)
+            continue
+        root = scroll_list_to_top(root=root)
+        tasks = parse_tasks(root)
+        if not tasks:
+            time.sleep(0.8)
+            continue
+        new_candidates = untried_doable_tasks(tasks, tried)
+        if new_candidates:
+            return root, tasks, new_candidates, True
+        sig = task_content_signature(tasks)
+        if sig != before_sig:
+            if sig == last_tasks_sig:
+                stable_changed += 1
+                if stable_changed >= 2:
+                    return root, tasks, [], True
+            else:
+                stable_changed = 0
+                last_tasks_sig = sig
+        time.sleep(0.8)
+    tasks = parse_tasks(root) if root is not None else []
+    return root, tasks, [], False
 
 
 def bring_swap_into_view(max_scrolls=12):
@@ -1706,11 +1887,11 @@ def main():
         if not tasks:
             log("没有解析到任务，停止")
             break
-        candidates = []
-        for t in tasks:
-            elig, _ = classify_task(t)
-            if elig and is_actionable(t) and t.key() not in tried:
-                candidates.append(t)
+        candidates = untried_doable_tasks(tasks, tried)
+        if candidates:
+            if empty_swaps:
+                log(f"  发现新的可做任务，连续无新任务计数清零（原 {empty_swaps} 次）")
+                empty_swaps = 0
         if not candidates:
             if args.swap_limit <= 0:
                 log("当前可做任务已处理完，未启用“换一换”，结束")
@@ -1722,32 +1903,11 @@ def main():
             if not box:
                 log("找不到“换一换”按钮，结束")
                 break
+            before_sig = task_content_signature(parse_tasks(root))
             log(f"当前可做任务已处理完，点“换一换”（已连续 {empty_swaps} 次未刷出新的可做任务）")
             tap(*center(box))
-            time.sleep(2.0)
-            root = dump_tree(timeout=8)
-            if root is not None and not is_task_page(root):
-                for label in ("确认", "确定", "换一换", "继续"):
-                    b, lb = find_visible_text(root, lambda t, d, label=label: t == label)
-                    if b:
-                        log(f"  点击确认“{lb}”")
-                        tap(*center(b))
-                        time.sleep(1.8)
-                        break
-                root = recover_task_page()
             swaps += 1
-            new_candidates = []
-            for attempt in range(3):
-                root = scroll_list_to_top()
-                tasks = parse_tasks(root)
-                new_candidates = []
-                for t in tasks:
-                    elig, _ = classify_task(t)
-                    if elig and is_actionable(t) and t.key() not in tried:
-                        new_candidates.append(t)
-                if new_candidates or attempt == 2:
-                    break
-                time.sleep(1.2)
+            root, tasks, new_candidates, refreshed = wait_after_swap(before_sig, tried)
             if new_candidates:
                 empty_swaps = 0
                 names = "、".join(t.title for t in new_candidates[:3])
@@ -1755,7 +1915,8 @@ def main():
                 log(f"  刷出新的可做任务：{names}{more}")
             else:
                 empty_swaps += 1
-                log(f"  本次未刷出新的可做任务（连续 {empty_swaps}/{args.swap_limit} 次）")
+                note = f"列表已刷新，共 {len(tasks)} 个任务" if refreshed else "等待超时/列表未变化"
+                log(f"  未刷出新的可做任务（{note}，连续 {empty_swaps}/{args.swap_limit} 次）")
             continue
         task = candidates[0]
         tried.add(task.key())
