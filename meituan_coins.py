@@ -202,19 +202,24 @@ def dump_ui():
     return xml if "<hierarchy" in xml else None
 
 
-def _shot_and_ocr(accurate=False):
+def _shot_ocr_cap(accurate=False):
     for _ in range(2):
         cap = capture_png()
         if cap:
             break
     else:
-        return 0, 0, []
+        return 0, 0, [], None
     data, w, h = cap
     try:
         lines = app_ocr.recognize(data, w, h, accurate)
     except Exception as e:
         log(f"  OCR 失败：{e}")
-        return w, h, None
+        return w, h, None, data
+    return w, h, lines, data
+
+
+def _shot_and_ocr(accurate=False):
+    w, h, lines, _ = _shot_ocr_cap(accurate)
     return w, h, lines
 
 
@@ -1124,6 +1129,90 @@ def click_ad_leave(nodes=None):
     return False
 
 
+def find_close_x_icon(png_data, w, h):
+    """在广告画面右上角查找独立绘制的“×”关闭图标（无 UI 节点/OCR 文本时兜底）。"""
+    if not png_data or not w or not h:
+        return None
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+    try:
+        img = cv2.imdecode(np.frombuffer(png_data, np.uint8), cv2.IMREAD_GRAYSCALE)
+    except Exception:
+        return None
+    if img is None:
+        return None
+    ih, iw = img.shape[:2]
+    if iw < 100 or ih < 100:
+        return None
+    x0 = int(iw * 0.76)
+    y0 = max(0, int(ih * 0.025))
+    y1 = min(ih, int(ih * 0.22))
+    roi = img[y0:y1, x0:iw]
+    if roi.size == 0:
+        return None
+    min_side = min(iw, ih)
+    min_px = max(12, int(min_side * 0.018))
+    max_px = max(min_px + 4, int(min_side * 0.075))
+    candidates = []
+    masks = (
+        ("bright", (roi >= 160).astype(np.uint8) * 255),
+        ("dark", (roi <= 90).astype(np.uint8) * 255),
+    )
+    for mode, mask in masks:
+        try:
+            n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        except Exception:
+            continue
+        for i in range(1, n):
+            x, y, bw, bh, area = stats[i]
+            acx = x0 + x + bw / 2.0
+            acy = y0 + y + bh / 2.0
+            if acx < iw * 0.78:
+                continue
+            if bw < min_px or bh < min_px or bw > max_px or bh > max_px:
+                continue
+            if not (0.65 <= bw / float(bh) <= 1.5):
+                continue
+            fill = area / float(bw * bh)
+            if not (0.05 <= fill <= 0.45):
+                continue
+            comp = labels[y:y + bh, x:x + bw] == i
+            ys, xs = np.nonzero(comp)
+            if not len(xs):
+                continue
+            xn = xs / float(max(1, bw - 1))
+            yn = ys / float(max(1, bh - 1))
+            on1 = np.abs(xn - yn) <= 0.20
+            on2 = np.abs(xn + yn - 1) <= 0.20
+            diag_frac = float((on1 | on2).mean())
+            # 必须是两条交叉对角线组成的细线“×”，排除方块/实心图形/普通文字。
+            if diag_frac < 0.85:
+                continue
+            if min(int(on1.sum()), int(on2.sum())) < area * 0.30:
+                continue
+            if not ((np.abs(xn - 0.5) <= 0.18) & (np.abs(yn - 0.5) <= 0.18)).any():
+                continue
+            quads = [
+                ((xn < 0.38) & (yn < 0.38)).any(),
+                ((xn > 0.62) & (yn < 0.38)).any(),
+                ((xn < 0.38) & (yn > 0.62)).any(),
+                ((xn > 0.62) & (yn > 0.62)).any(),
+            ]
+            if not all(quads):
+                continue
+            score = diag_frac * 100 + min(int(on1.sum()), int(on2.sum())) / float(area) * 50
+            score -= abs(acx / iw - 0.91) * 10 + abs(acy / ih - 0.07) * 10
+            candidates.append((score, acx, acy))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    _, cx, cy = candidates[0]
+    return int(round(cx)), int(round(cy))
+
+
 def close_ad():
     """关闭广告或广告离开确认弹窗。"""
     w, h = screen_size()
@@ -1167,15 +1256,32 @@ def close_ad():
         log(f"  点广告右上角关闭按钮 ({int(best[1])},{int(best[2])})")
         time.sleep(0.9)
         return True
-    if not nodes:
-        w, h, lines = _shot_and_ocr(False)
-        for l in lines or []:
-            t = l[4].strip()
-            if AD_LEAVE_RE.search(t) or AD_CLOSE_RE.fullmatch(t) or "跳过" in t:
-                tap(*center(l))
-                log(f"  点广告关闭（OCR）“{t}”")
-                time.sleep(0.9)
-                return True
+    sw, sh, lines, png = _shot_ocr_cap(False)
+    if sw and sh:
+        w, h = sw, sh
+    for l in lines or []:
+        t = l[4].strip()
+        if AD_LEAVE_RE.search(t) or AD_CLOSE_RE.fullmatch(t) or "跳过" in t:
+            tap(*center(l))
+            log(f"  点广告关闭（OCR）“{t}”")
+            time.sleep(0.9)
+            return True
+    for l in lines or []:
+        t = l[4].strip()
+        if t not in ("×", "✕", "✖", "╳", "✗", "X", "x"):
+            continue
+        cx, cy = center(l)
+        if cx > w * 0.78 and cy < h * 0.30:
+            tap(int(cx), int(cy))
+            log(f"  点广告右上角关闭符号“{t}”")
+            time.sleep(0.9)
+            return True
+    pt = find_close_x_icon(png, w, h)
+    if pt:
+        tap(*pt)
+        log(f"  点广告右上角关闭图标 ({pt[0]},{pt[1]})")
+        time.sleep(0.9)
+        return True
     log("  找不到广告关闭按钮，返回")
     back()
     time.sleep(0.9)
