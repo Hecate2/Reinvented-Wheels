@@ -244,11 +244,18 @@ def parse_nodes(xml):
     except ET.ParseError:
         return []
     nodes = []
-    for e in root.iter("node"):
+
+    def walk(e):
+        if e.tag != "node":
+            for child in e:
+                walk(child)
+            return
         a = e.attrib
         b = parse_bounds(a.get("bounds", ""))
-        if not b:
-            continue
+        # 祖先 bounds 无效（如 WebView 中隐藏的轮播项 [0,0][0,0]）时，
+        # 后代可能仍带过期的非零 bounds；整棵子树都不可见，必须跳过。
+        if not valid_box(b):
+            return
         nodes.append(Node(
             cls=a.get("class", "").split(".")[-1],
             text=a.get("text", "").strip(),
@@ -258,6 +265,10 @@ def parse_nodes(xml):
             bounds=b,
             package=a.get("package", ""),
         ))
+        for child in e:
+            walk(child)
+
+    walk(root)
     return nodes
 
 
