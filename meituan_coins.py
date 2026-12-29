@@ -1001,6 +1001,8 @@ def ensure_game_zone(refresh=False):
     log("确认游戏区页面")
     unknown = 0
     fast_mode = False  # 点底部“视频”后用 OCR 快速识别视频流顶部的“游戏”标签
+    game_tab_taps = 0  # 已点“游戏”标签次数，防止当前就在已选中的“游戏”标签页时死循环
+    zone_scroll_tried = False
     for i in range(16):
         pkg, act = focus()
         if pkg != PKG:
@@ -1050,12 +1052,23 @@ def ensure_game_zone(refresh=False):
                     game_pt = (screen.w * 0.44, screen.h * 0.062)
                     break
         if game_pt:
-            tap(*game_pt)
-            log("  点顶部“游戏”标签")
-            unknown = 0
-            fast_mode = False
-            time.sleep(1.5)
-            continue
+            if game_tab_taps == 0:
+                tap(*game_pt)
+                log("  点顶部“游戏”标签")
+                game_tab_taps += 1
+                unknown = 0
+                fast_mode = False
+                time.sleep(1.5)
+                continue
+            if not zone_scroll_tried:
+                # 已点过一次仍未识别到游戏区：可能本来就在“游戏”标签页，只是页面向下滚到了
+                # 不包含分区标题/奖励卡的区域（再点标签无效果），滑回顶部即可重新识别。
+                zone_scroll_tried = True
+                log("  点击“游戏”标签后页面未变化，滑回顶部查找游戏区")
+                scroll_to_top()
+                unknown = 0
+                fast_mode = False
+                continue
         # 底部导航“视频”
         vid_pt = None
         for n in screen.nodes:
@@ -1088,13 +1101,22 @@ def ensure_game_zone(refresh=False):
                (len(t) <= 12 and any(k in t for k in ("推荐", "短剧", "小说"))
                 and "游戏中心" not in t)
                for t in top_texts):
-            pt = (int(screen.w * 0.44), int(screen.h * 0.062))
-            tap(*pt)
-            log("  点顶部“游戏”标签（固定位置兜底）")
-            unknown = 0
-            fast_mode = False
-            time.sleep(1.8)
-            continue
+            if game_tab_taps == 0:
+                pt = (int(screen.w * 0.44), int(screen.h * 0.062))
+                tap(*pt)
+                log("  点顶部“游戏”标签（固定位置兜底）")
+                game_tab_taps += 1
+                unknown = 0
+                fast_mode = False
+                time.sleep(1.8)
+                continue
+            if not zone_scroll_tried:
+                zone_scroll_tried = True
+                log("  点击“游戏”标签后页面未变化，滑回顶部查找游戏区")
+                scroll_to_top()
+                unknown = 0
+                fast_mode = False
+                continue
         if fast_mode:
             # OCR 没找到导航控件，退回完整截图+UI dump 再判断
             fast_mode = False
