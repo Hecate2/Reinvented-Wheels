@@ -11,7 +11,8 @@
     跳到其他 App 的任务等待一段时间后用 am force-stop 结束它回到支付宝；
     等待期间如果目标 App 又弹出别的新 App，也会把新 App 杀掉并拉回目标 App；
     任务完成后槽位会替换成新任务，脚本每次重新解析 →
-    当前所有可做任务都尝试完后，才谨慎点“换一换”，并限制次数。
+    当前所有可做任务都尝试完后，才谨慎点“换一换”；
+    仅当连续 3 次“换一换”都没有刷出新的可做任务时才退出。
 
 不依赖大模型视觉：列表/坐标优先 uiautomator dump，动态浏览页用本机 OCR 兜底
 （复用 app_ocr.py，优先 RapidOCR，macOS 可回退系统 Vision）。
@@ -1671,7 +1672,7 @@ def main():
     parser = argparse.ArgumentParser(description="支付宝菜鸟“现金活动会场”自动做任务")
     parser.add_argument("--dry-run", action="store_true", help="只解析并打印任务列表，不执行")
     parser.add_argument("--max-tasks", type=int, default=50, help="最多完成多少个任务（默认 50）")
-    parser.add_argument("--swap-limit", type=int, default=3, help="最多点几次“换一换”（默认 3，0 禁用）")
+    parser.add_argument("--swap-limit", type=int, default=3, help="连续多少次“换一换”未刷出新的可做任务即结束（默认 3，0 禁用“换一换”）")
     parser.add_argument("--app-wait", type=float, default=19.0, help="外部 App 停留秒数（默认 19，含页面加载余量）")
     parser.add_argument("--meituan-wait", type=float, default=40.0, help="美团视频停留秒数（默认 40）")
     parser.add_argument("--browse-timeout", type=float, default=45.0, help="浏览任务超时秒数（默认 45）")
@@ -1696,6 +1697,7 @@ def main():
     done = 0
     failed = []
     swaps = 0
+    empty_swaps = 0
     while done < args.max_tasks:
         root = dump_tree(timeout=8)
         if root is None or not is_task_page(root):
@@ -1710,14 +1712,17 @@ def main():
             if elig and is_actionable(t) and t.key() not in tried:
                 candidates.append(t)
         if not candidates:
-            if swaps >= args.swap_limit:
-                log("当前可做任务已处理完，换一换次数已达上限")
+            if args.swap_limit <= 0:
+                log("当前可做任务已处理完，未启用“换一换”，结束")
+                break
+            if empty_swaps >= args.swap_limit:
+                log(f"连续 {empty_swaps} 次“换一换”都没有刷出新的可做任务，结束")
                 break
             box, root = bring_swap_into_view()
             if not box:
                 log("找不到“换一换”按钮，结束")
                 break
-            log(f"当前可做任务已处理完，点“换一换”（{swaps + 1}/{args.swap_limit}）")
+            log(f"当前可做任务已处理完，点“换一换”（已连续 {empty_swaps} 次未刷出新的可做任务）")
             tap(*center(box))
             time.sleep(2.0)
             root = dump_tree(timeout=8)
@@ -1731,7 +1736,26 @@ def main():
                         break
                 root = recover_task_page()
             swaps += 1
-            root = scroll_list_to_top()
+            new_candidates = []
+            for attempt in range(3):
+                root = scroll_list_to_top()
+                tasks = parse_tasks(root)
+                new_candidates = []
+                for t in tasks:
+                    elig, _ = classify_task(t)
+                    if elig and is_actionable(t) and t.key() not in tried:
+                        new_candidates.append(t)
+                if new_candidates or attempt == 2:
+                    break
+                time.sleep(1.2)
+            if new_candidates:
+                empty_swaps = 0
+                names = "、".join(t.title for t in new_candidates[:3])
+                more = f" 等 {len(new_candidates)} 个" if len(new_candidates) > 3 else ""
+                log(f"  刷出新的可做任务：{names}{more}")
+            else:
+                empty_swaps += 1
+                log(f"  本次未刷出新的可做任务（连续 {empty_swaps}/{args.swap_limit} 次）")
             continue
         task = candidates[0]
         tried.add(task.key())
@@ -1753,7 +1777,8 @@ def main():
     root = dump_tree(timeout=8)
     if root is None or not is_task_page(root):
         root = recover_task_page()
-    log(f"结束：完成 {done} 个，失败/未确认 {len(failed)} 个，换一换 {swaps} 次，余额 {balance_from_root(root)} 元")
+    log(f"结束：完成 {done} 个，失败/未确认 {len(failed)} 个，换一换 {swaps} 次"
+        f"（连续无新任务 {empty_swaps} 次），余额 {balance_from_root(root)} 元")
     if failed:
         log("未确认完成：" + "、".join(failed))
     return 0
