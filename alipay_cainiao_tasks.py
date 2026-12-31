@@ -1873,10 +1873,14 @@ def main():
         print_tasks(root, tasks)
         return 0
 
-    log(f"开始：余额 {balance_from_root(root)} 元，共 {len(tasks)} 个任务")
+    start_balance = balance_from_root(root)
+    expected_balance = start_balance
+    log(f"开始：余额 {start_balance} 元，共 {len(tasks)} 个任务")
     tried = set()
     done = 0
     failed = []
+    pending = []  # 奖励延迟到账的任务（如头条极速版），先跳过、后续按余额确认
+    pending_titles = set()
     swaps = 0
     empty_swaps = 0
     while done < args.max_tasks:
@@ -1887,7 +1891,17 @@ def main():
         if not tasks:
             log("没有解析到任务，停止")
             break
-        candidates = untried_doable_tasks(tasks, tried)
+        bal_now = balance_from_root(root)
+        if pending and bal_now is not None and expected_balance is not None:
+            while pending and bal_now + 0.004 >= expected_balance + pending[0].reward:
+                p = pending.pop(0)
+                expected_balance = round(expected_balance + p.reward, 2)
+                done += 1
+                log(f"  延迟到账确认：{p.title} +{p.reward:.2f} 元，现金 {bal_now:.2f} 元（已完成 {done} 个）")
+        for t in tasks:
+            if t.title in pending_titles:
+                tried.add(t.key())
+        candidates = [t for t in untried_doable_tasks(tasks, tried) if t.title not in pending_titles]
         if candidates:
             if empty_swaps:
                 log(f"  发现新的可做任务，连续无新任务计数清零（原 {empty_swaps} 次）")
@@ -1931,17 +1945,33 @@ def main():
         ok = execute_task(vis_task, args)
         if ok:
             done += 1
+            if expected_balance is not None:
+                expected_balance = round(expected_balance + vis_task.reward, 2)
+        elif "头条极速版" in vis_task.title:
+            pending.append(vis_task)
+            pending_titles.add(vis_task.title)
+            tried.add(vis_task.key())
+            log(f"  奖励可能延迟到账，先不判失败、继续其他任务（待确认 {len(pending)} 个）")
         else:
-            failed.append(task.title)
+            failed.append(vis_task.title)
         log(f"进度：已完成 {done} 个，失败/未确认 {len(failed)} 个")
 
     root = dump_tree(timeout=8)
     if root is None or not is_task_page(root):
         root = recover_task_page()
-    log(f"结束：完成 {done} 个，失败/未确认 {len(failed)} 个，换一换 {swaps} 次"
-        f"（连续无新任务 {empty_swaps} 次），余额 {balance_from_root(root)} 元")
+    final_balance = balance_from_root(root)
+    if pending and final_balance is not None and expected_balance is not None:
+        while pending and final_balance + 0.004 >= expected_balance + pending[0].reward:
+            p = pending.pop(0)
+            expected_balance = round(expected_balance + p.reward, 2)
+            done += 1
+            log(f"  延迟到账确认：{p.title} +{p.reward:.2f} 元，现金 {final_balance:.2f} 元（已完成 {done} 个）")
+    log(f"结束：完成 {done} 个，失败/未确认 {len(failed)} 个，延迟到账待确认 {len(pending)} 个，"
+        f"换一换 {swaps} 次（连续无新任务 {empty_swaps} 次），余额 {final_balance} 元")
     if failed:
         log("未确认完成：" + "、".join(failed))
+    if pending:
+        log("延迟到账待确认：" + "、".join(p.title for p in pending))
     return 0
 
 
