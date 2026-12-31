@@ -1434,8 +1434,30 @@ def media_region_changes():
     return mean > 2.5
 
 
+def top_left_countdown(lines, w, h):
+    """识别左上角倒计时（小游戏常见 Ns / N秒 / mm:ss），返回最大秒数或 None。"""
+    best = None
+    for box, t in lines_to_boxes(lines):
+        cx, cy = center(box)
+        if cx > w * 0.55 or cy > h * 0.22:
+            continue
+        s = t.strip().replace(" ", "")
+        m = re.search(r"(\d{1,3})(?:s|S|秒)", s)
+        if m:
+            sec = int(m.group(1))
+        else:
+            m = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", s)
+            if not m:
+                continue
+            sec = int(m.group(1)) * 60 + int(m.group(2))
+        if 0 < sec <= 180:
+            best = sec if best is None else max(best, sec)
+    return best
+
+
 def watch_one_video(timeout=80):
-    """看完一个视频/浏览广告：结束后点右上角关闭；需滑屏的浏览广告自动滑屏。"""
+    """看完一个视频/浏览广告：结束后点右上角关闭；需滑屏的浏览广告自动滑屏。
+    有时会进入小游戏页：只需留在游戏内等左上角倒计时结束即可完成任务。"""
     w, h = screen_size()
     start = time.time()
     saw_countdown = False
@@ -1445,12 +1467,22 @@ def watch_one_video(timeout=80):
     last_count_change = time.time()
     browsing_mode = False
     last_swipe = 0.0
-    while time.time() - start < timeout:
+    game_mode = False
+    game_deadline = 0.0
+    last_game_check = 0.0
+    while True:
+        now = time.time()
+        elapsed = now - start
+        if game_mode:
+            if now >= game_deadline or elapsed >= 240:
+                break
+        elif elapsed >= timeout:
+            break
         lines = ocr_top_lines(430)
         joined = " ".join(t for _, t in lines_to_boxes(lines))
         now = time.time()
-        if "后领奖" in joined or ("秒" in joined and any(
-                k in joined for k in ("奖励", "领奖", "浏览"))):
+        if not game_mode and ("后领奖" in joined or ("秒" in joined and any(
+                k in joined for k in ("奖励", "领奖", "浏览")))):
             saw_countdown = True
             m = re.search(r"(\d+)\s*秒", joined)
             if m:
@@ -1462,6 +1494,24 @@ def watch_one_video(timeout=80):
                 or (saw_countdown and "关闭领取" in joined):
             claimed = True
             break
+        if not saw_countdown and not game_mode:
+            gsec = top_left_countdown(lines, w, h)
+            if gsec is not None:
+                game_mode = True
+                game_deadline = now + gsec + 3.0
+                log(f"  进入小游戏页（左上角倒计时 {gsec} 秒），留在游戏内等待完成...")
+        if game_mode:
+            if "挑战成功" in joined or "任务完成" in joined:
+                claimed = True
+                break
+            if now - last_game_check >= 2.0:
+                last_game_check = now
+                root = dump_tree(timeout=2)
+                if root is not None and is_task_page(root):
+                    log("  小游戏结束，已回到任务列表")
+                    return "claimed"
+            time.sleep(1.0)
+            continue
         elapsed = now - start
         if not saw_countdown and elapsed >= 2.0 and "关闭领取" in joined:
             log("  遇到“关闭领取奖励”广告页，点右上角关闭重试")
@@ -1495,6 +1545,15 @@ def watch_one_video(timeout=80):
             time.sleep(1.2)
             return "long"
         time.sleep(1.0)
+    if game_mode and not claimed:
+        log("  小游戏倒计时结束，关闭并返回任务页")
+        root = dump_tree(timeout=4)
+        if root is not None and is_task_page(root):
+            return "claimed"
+        if not close_watch_ad():
+            back()
+        time.sleep(1.0)
+        return "game"
     if not claimed:
         log("  未等到“已领奖”，关闭当前广告页")
         if not close_watch_ad():
