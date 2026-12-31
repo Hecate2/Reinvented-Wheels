@@ -722,6 +722,8 @@ def return_to_task_page(timeout=12):
     """从外部 App/跳转页/内部页回到任务列表；不会在任务页上误按返回。"""
     deadline = time.time() + timeout
     backs = 0
+    nav_taps = 0
+    dialog_closes = 0
     last_note = ""
     while time.time() < deadline:
         pkg, _ = focus()
@@ -742,14 +744,15 @@ def return_to_task_page(timeout=12):
         root = dump_tree(timeout=5)
         if root is not None and is_task_page(root):
             return root
-        if root is not None and dismiss_page_dialog(root):
+        if root is not None and dialog_closes < 4 and dismiss_page_dialog(root, ocr_fallback=True):
             log("  关闭支付宝页面弹窗")
+            dialog_closes += 1
             continue
         nav = find_alipay_nav_close(root)
-        if nav:
+        if nav and nav_taps < 3:
             log(f"  点击页面顶部关闭/返回 {center(nav)}")
             tap(*center(nav))
-            backs += 1
+            nav_taps += 1
             time.sleep(1.2)
             continue
         if root is None:
@@ -1653,15 +1656,41 @@ def handle_internal_page(root, args):
     return "Alipay 内页面已处理"
 
 
-def dismiss_page_dialog(root):
+def ocr_dismiss_dialog():
+    """XML 看不到原生授权弹窗（如“发送以下消息”底部弹层）时，用 OCR 点“取消/不同意”。"""
+    lines = ocr_full_lines()
+    boxes = lines_to_boxes(lines)
+    joined = " ".join(t for _, t in boxes)
+    if not any(k in joined for k in ("发送以下消息", "隐私保护指引", "申请", "授权", "权限")):
+        return False
+    for label in ("取消", "不同意", "拒绝，不再询问", "不允许", "拒绝", "我知道了", "以后再说"):
+        for box, t in boxes:
+            if t.strip() == label:
+                log(f"  OCR 关闭弹窗“{label}”")
+                tap(*center(box))
+                time.sleep(0.8)
+                return True
+    return False
+
+
+def dismiss_page_dialog(root, ocr_fallback=False):
     """关闭小程序权限/提示弹窗（优先拒绝授权，不点关闭页面的 X）。"""
-    for label in ("拒绝", "不允许", "跳过", "我知道了", "以后再说"):
-        box, lb = find_visible_text(root, lambda t, d, label=label: t == label or d == label)
+    labels = ("不同意", "拒绝，不再询问", "拒绝", "不允许", "跳过", "我知道了", "以后再说", "取消")
+    for label in labels:
+        def match(t, d, label=label):
+            t = (t or "").strip()
+            d = (d or "").strip()
+            return t == label or d == label or (
+                label in ("拒绝", "不同意") and (t.startswith("拒绝，") or t.startswith("不同意"))
+            )
+        box, lb = find_visible_text(root, match)
         if box:
             log(f"  关闭页面弹窗“{lb}”")
             tap(*center(box))
             time.sleep(0.8)
             return True
+    if ocr_fallback:
+        return ocr_dismiss_dialog()
     return False
 
 
