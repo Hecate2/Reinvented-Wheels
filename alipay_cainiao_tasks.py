@@ -289,11 +289,18 @@ class Task:
         return (self.slot, self.title, round(self.reward, 2))
 
 
+VENUE_NAMES = ("现金活动会场", "现金会场")
+
+
+def is_cash_venue_text(text):
+    return any(name in (text or "") for name in VENUE_NAMES)
+
+
 def is_task_page(root):
     if root is None:
         return False
     for _, t, d, _ in visible_entries(root):
-        if "现金活动会场" in t or "现金活动会场" in d:
+        if is_cash_venue_text(t) or is_cash_venue_text(d):
             return True
     return False
 
@@ -522,8 +529,8 @@ def wait_cainiao_home_loaded(timeout=16):
 
 
 def open_cash_page():
-    """从支付宝首页或菜鸟小程序首页进入“现金活动会场”。"""
-    log("进入菜鸟“现金活动会场”...")
+    """从支付宝首页或菜鸟小程序首页进入“现金会场”（旧称“现金活动会场”）。"""
+    log("进入菜鸟“现金会场”...")
     pkg, _ = focus()
     if pkg != ALIPAY_PKG:
         if not launch_pkg(ALIPAY_PKG):
@@ -599,7 +606,7 @@ def open_cash_page():
 
 def top_ocr_says_task(lines=None):
     lines = lines if lines is not None else ocr_top_lines(430)
-    return any("现金活动会场" in t for _, t in lines_to_boxes(lines))
+    return any(is_cash_venue_text(t) for _, t in lines_to_boxes(lines))
 
 
 def is_external_pkg(pkg):
@@ -1737,7 +1744,7 @@ def inspect_alipay_page():
     joined = " ".join(t for _, t in lines_to_boxes(lines))
     if "可领奖励" in joined or "秒后可领" in joined:
         return "browse", None, lines, None, joined
-    if "现金活动会场" in joined:
+    if is_cash_venue_text(joined):
         return "task", None, lines, None, joined
     return "unknown", None, lines, None, joined
 
@@ -1920,7 +1927,7 @@ def main():
 
     root = ensure_task_page()
     if root is None or not is_task_page(root):
-        log("未能进入菜鸟“现金活动会场”")
+        log("未能进入菜鸟“现金会场”")
         return 1
     root = scroll_list_to_top()
     if not args.dry_run:
