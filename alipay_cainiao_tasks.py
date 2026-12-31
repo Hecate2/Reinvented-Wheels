@@ -1957,6 +1957,8 @@ def main():
                 expected_balance = round(expected_balance + p.reward, 2)
                 done += 1
                 log(f"  延迟到账确认：{p.title} +{p.reward:.2f} 元，现金 {bal_now:.2f} 元（已完成 {done} 个）")
+        if not pending and bal_now is not None:
+            expected_balance = bal_now
         for t in tasks:
             if t.title in pending_titles:
                 tried.add(t.key())
