@@ -502,15 +502,16 @@ def is_cainiao_home(root):
     if root is None:
         return False
     text = " ".join(text_of(e) + " " + desc_of(e) for e in root.iter("node"))
-    return "全网包裹一键查" in text or "全部任务" in text
+    return any(k in text for k in (
+        "全网包裹一键查", "全部任务", "取包裹", "寄包裹", "卡券包", "在途包裹"
+    ))
 
 
-def wait_cainiao_home_loaded(timeout=16):
-    """等待菜鸟小程序首页加载完成（骨架屏时下拉刷新），返回含“全部任务”的 root。"""
-    w, h = screen_size()
+def wait_cainiao_home_loaded(timeout=10):
+    """等待菜鸟小程序首页加载完成，返回当前 root；不做下拉刷新。"""
     deadline = time.time() + timeout
-    last_swipe = 0.0
     root = None
+    last_ocr = 0.0
     while time.time() < deadline:
         root = dump_tree(timeout=6)
         if root is not None and is_task_page(root):
@@ -518,14 +519,37 @@ def wait_cainiao_home_loaded(timeout=16):
         box, _ = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
         if box:
             return root
-        if time.time() - last_swipe >= 3.0:
-            log("  菜鸟小程序首页加载中，下拉刷新...")
-            swipe(w // 2, int(h * 0.30), w // 2, int(h * 0.62), 600)
-            last_swipe = time.time()
-            time.sleep(1.5)
-        else:
-            time.sleep(1.0)
+        if root is not None and is_cainiao_home(root) and time.time() - last_ocr >= 2.0:
+            last_ocr = time.time()
+            text = " ".join(t for _, t in lines_to_boxes(ocr_full_lines())).replace(" ", "")
+            if "全部任务" in text or "现金会场" in text:
+                return root
+        time.sleep(1.0)
     return root
+
+
+def click_ocr_cash_entry():
+    """菜鸟首页的“全部任务/现金会场”横幅文本可能不在 XML 中，用 OCR 定位点击。"""
+    boxes = lines_to_boxes(ocr_full_lines())
+    for name in ("全部任务", "现金会场"):
+        for box, t in boxes:
+            if name in t.replace(" ", ""):
+                log(f"  OCR 点击“{name}”")
+                tap(*center(box))
+                return True
+    return False
+
+
+def click_cash_entry_from_home(root):
+    """从菜鸟小程序首页进入现金会场：先 XML，再 OCR。"""
+    box, label = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
+    if box:
+        log(f"  点击“{label}”")
+        tap(*center(box))
+    elif not click_ocr_cash_entry():
+        return None
+    root = wait_task_page(timeout=10)
+    return root if root is not None and is_task_page(root) else None
 
 
 def open_cash_page():
@@ -541,21 +565,16 @@ def open_cash_page():
         root = dump_tree(timeout=8)
         if root is not None and is_task_page(root):
             return root
-        # 已在菜鸟小程序首页但内容还没加载：等待/下拉刷新
+        # 已在菜鸟小程序首页但内容还没加载：等待（不刷新页面）
         if is_cainiao_home(root):
             box, _ = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
             if not box:
                 root = wait_cainiao_home_loaded()
                 if root is not None and is_task_page(root):
                     return root
-        # 菜鸟小程序首页：点“全部任务”
-        box, label = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
-        if box:
-            log(f"  点击“{label}”")
-            tap(*center(box))
-            root = wait_task_page(timeout=8)
-            if root is not None and is_task_page(root):
-                return root
+            task_root = click_cash_entry_from_home(root)
+            if task_root is not None:
+                return task_root
         # 支付宝首页：点“菜鸟”入口
         box, label = find_visible_text(
             root, lambda t, d: (t == "菜鸟" or d == "菜鸟"), min_y_ratio=0.12
@@ -567,13 +586,9 @@ def open_cash_page():
             root = wait_cainiao_home_loaded()
             if root is not None and is_task_page(root):
                 return root
-            box2, label2 = find_visible_text(root, lambda t, d: "全部任务" in t or "全部任务" in d)
-            if box2:
-                log(f"  点击“{label2}”")
-                tap(*center(box2))
-                root = wait_task_page(timeout=8)
-                if root is not None and is_task_page(root):
-                    return root
+            task_root = click_cash_entry_from_home(root)
+            if task_root is not None:
+                return task_root
         # 菜鸟首页兜底：点“更多”
         box, label = find_visible_text(
             root, lambda t, d: t == "更多" and not d, min_y_ratio=0.25, max_y_ratio=0.6
@@ -589,6 +604,7 @@ def open_cash_page():
             lines = ocr_full_lines()
             for pred, name in (
                 (lambda t: "全部任务" in t, "全部任务"),
+                (lambda t: "现金会场" in t, "现金会场"),
                 (lambda t: t == "菜鸟", "菜鸟"),
                 (lambda t: "更多" in t, "更多"),
             ):
@@ -596,7 +612,7 @@ def open_cash_page():
                 if b:
                     log(f"  OCR 点击“{name}”")
                     tap(*center(b))
-                    root = wait_task_page(timeout=8)
+                    root = wait_task_page(timeout=10)
                     if root is not None and is_task_page(root):
                         return root
                     break
