@@ -335,24 +335,26 @@ class Screen:
     bottom: int
     cards: list = None
     ocr_ok: bool = True
+    png: bytes = None
 
 
 def capture_screen(accurate=False, with_ui=True):
     if with_ui:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            f_img = ex.submit(_shot_and_ocr, accurate)
+            f_img = ex.submit(_shot_ocr_cap, accurate)
             f_xml = ex.submit(dump_ui)
-            w, h, lines = f_img.result()
+            w, h, lines, png = f_img.result()
             xml = f_xml.result()
     else:
-        w, h, lines = _shot_and_ocr(accurate)
+        w, h, lines, png = _shot_ocr_cap(accurate)
         xml = None
     nodes = parse_nodes(xml)
     if not w or not h:
         return Screen(0, 0, [], None, [], 0, 0, None, False)
     ocr_ok = lines is not None
     top, bottom = content_rect(nodes, w, h)
-    return Screen(w, h, lines or [], xml, nodes, top, bottom, ocr_ok=ocr_ok)
+    return Screen(w, h, lines or [], xml, nodes, top, bottom,
+                  ocr_ok=ocr_ok, png=png)
 
 
 def grab_screen():
@@ -488,6 +490,37 @@ def parse_ui_cards(screen):
     return uniq
 
 
+def _load_badge_image(png):
+    if not png:
+        return None
+    try:
+        import io
+        from PIL import Image
+        return Image.open(io.BytesIO(png)).convert("RGB")
+    except Exception:
+        return None
+
+
+def _badge_style_ok(img, line):
+    """真实奖励徽标是深色胶囊上的浅黄文字；排除游戏图内白色 +1 等伪徽标。"""
+    if img is None:
+        return True
+    x1, y1, x2, y2, _ = line
+    left, top = max(0, int(x1)), max(0, int(y1))
+    right, bottom = min(img.width, int(x2)), min(img.height, int(y2))
+    if right <= left or bottom <= top:
+        return True
+    pixels = list(img.crop((left, top, right, bottom)).getdata())
+    bright = [p for p in pixels if (p[0] + p[1] + p[2]) / 3.0 >= 150]
+    if len(bright) < 6:
+        return True
+    n = float(len(bright))
+    r = sum(p[0] for p in bright) / n
+    g = sum(p[1] for p in bright) / n
+    b = sum(p[2] for p in bright) / n
+    return (r - b) >= 25 and (g - b) >= 15
+
+
 def parse_reward_cards(screen, current_seconds):
     """结合 UI 卡片结构与 OCR 奖励徽标，返回 (cards, 新 carried_seconds)。"""
     w, h = screen.w, screen.h
@@ -495,6 +528,7 @@ def parse_reward_cards(screen, current_seconds):
     ui_cards = parse_ui_cards(screen)
 
     # OCR 徽标（排除 “任务完成 +N” 等浮层提示）
+    badge_img = _load_badge_image(screen.png)
     toast_titles = [l for l in lines
                     if TOAST_TITLE_RE.search(l[4]) and not TOAST_SKIP_RE.search(l[4])]
     badges = []
@@ -520,6 +554,8 @@ def parse_reward_cards(screen, current_seconds):
             continue
         reward = int(m.group(1))
         if not (1 <= reward <= 9999):
+            continue
+        if not _badge_style_ok(badge_img, l):
             continue
         try_sec = _near_try_seconds(l, lines)
         badges.append((l, reward, try_sec))
