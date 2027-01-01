@@ -1466,8 +1466,8 @@ def exit_game():
                 if pkg2 == PKG and is_game_activity(act2):
                     if confirm_update_restart():
                         wait_game_restart()
-                    else:
-                        click_ad_leave()
+                    elif not click_ad_leave():
+                        dismiss_fail_result_dialog()
             continue
         log(f"  已离开游戏页面：{act}")
         return True
@@ -1478,6 +1478,26 @@ def exit_game():
         time.sleep(0.8)
         return False
     return pkg == PKG
+
+
+def dismiss_fail_result_dialog(nodes=None):
+    """关闭游戏内“广告任务未完成/无法获得奖励”结果弹窗，避免返回键无法退出。"""
+    if nodes is None:
+        nodes = parse_nodes(dump_ui())
+    labels = [_node_label(n) for n in nodes
+              if valid_box(n.bounds) and _node_label(n)]
+    if not any(FAIL_TOAST_RE.search(t) for t in labels):
+        return False
+    for n in nodes:
+        if not n.clickable or not valid_box(n.bounds):
+            continue
+        label = (n.text or n.desc).strip()
+        if label in ("确认", "确定", "知道了", "好的", "关闭"):
+            tap(*center(n.bounds))
+            log(f"  游戏内未完成提示，点“{label}”")
+            time.sleep(0.6)
+            return True
+    return False
 
 
 def parse_toast_lines(lines, w, h):
@@ -1690,6 +1710,11 @@ def find_next_card(scanner, done, max_steps=30, miss_limit=5):
             log("  截图/OCR 失败，停止扫描")
             return None
         if not is_zone_screen(screen):
+            if step > 0:
+                # 向下扫描后滑入底部游戏库/推荐流等非奖励区，说明奖励区已扫完；
+                # 不要在这里调用 ensure_game_zone（会滑回顶部并反复重扫）。
+                log("  已滑出可识别游戏区，停止扫描")
+                return None
             log("  当前不在游戏区，尝试回到游戏区")
             if not ensure_game_zone():
                 return None
@@ -1745,6 +1770,9 @@ def scan_all_cards(scanner):
         if screen is None:
             break
         if not is_zone_screen(screen):
+            if step > 0:
+                log("  已滑出可识别游戏区，停止扫描")
+                break
             if not ensure_game_zone():
                 break
             continue
